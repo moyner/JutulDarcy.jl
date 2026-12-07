@@ -74,14 +74,92 @@ end
     right = NFVM.NFVMLinearDiscretization(1, 2, -1.0, 4.0, [(4, -3.0)])
     density = reshape([10.0, 8.0, 7.0, 9.0], 1, :)
     depth = -5.0
+    model = reservoir_model(setup_reservoir_model(
+        reservoir_domain(CartesianMesh((2, 2))), SinglePhaseSystem()))
     for scheme in (:ntpfa, :nmpfa)
         disc = NFVM.NFVMNonLinearDiscretization(left, right; scheme = scheme)
         function flux(density)
-            potential = 1.0e5 .- JutulDarcy.gravity_constant*depth.*density
-            return JutulDarcy.nfvm_potential_difference(potential, density, depth, disc, 1)
+            state = (Pressure = fill(1.0e5, 4), PhaseMassDensities = density,
+                AdjustedCellDepths = fill(depth, 4))
+            return only(JutulDarcy.darcy_permeability_potential_differences(
+                1, state, model, nothing, disc, nothing))
         end
         @test flux(density) ≈ 0.0 atol = 1.0e-9
         @test ForwardDiff.gradient(flux, density) ≈ zeros(1, 4) atol = 1.0e-9
+    end
+end
+
+@testset "NFVM gravity reference invariance" begin
+    NFVM = Jutul.NFVM
+    left = NFVM.NFVMLinearDiscretization(1, 2, -3.0e-12, 1.0e-12, [(3, 2.0e-12)])
+    right = NFVM.NFVMLinearDiscretization(1, 2, -1.0e-12, 4.0e-12, [(4, -3.0e-12)])
+    pressure = [1.0e7 1.0005e7 1.0003e7 1.0007e7;
+                1.01e7 1.0108e7 1.0101e7 1.0105e7]
+    density = [1000.0 800.0 900.0 850.0; 100.0 80.0 90.0 85.0]
+    depths = [-10.0, -8.0, -7.0, -6.0]
+    system = ImmiscibleSystem((AqueousPhase(), LiquidPhase()))
+    model = reservoir_model(setup_reservoir_model(
+        reservoir_domain(CartesianMesh((2, 2))), system))
+    for disc in (
+            NFVM.merge_to_avgmpfa(left, right),
+            NFVM.NFVMNonLinearDiscretization(left, right; scheme = :ntpfa),
+            NFVM.NFVMNonLinearDiscretization(left, right; scheme = :nmpfa),
+        )
+        function flux(values, shift)
+            rho = reshape(values, size(density))
+            z = depths .+ shift
+            state = (Pressure = vec(pressure[1, :]),
+                CapillaryPressure = reshape(pressure[2, :] - pressure[1, :], 1, :),
+                PhaseMassDensities = rho, AdjustedCellDepths = z)
+            return collect(JutulDarcy.darcy_permeability_potential_differences(
+                1, state, model, nothing, disc, nothing, 1:2))
+        end
+        reference = flux(vec(density), 0.0)
+        jacobian = ForwardDiff.jacobian(rho -> flux(rho, 0.0), vec(density))
+        @test all(isfinite, jacobian)
+        for shift in (-100.0, -1000.0, -10000.0)
+            @test flux(vec(density), shift) ≈ reference rtol = 1.0e-10 atol = 1.0e-17
+            @test ForwardDiff.jacobian(rho -> flux(rho, shift), vec(density)) ≈ jacobian rtol = 1.0e-9 atol = 1.0e-17
+        end
+    end
+end
+
+@testset "NFVM two-point fallback preserves multiphase gravity" begin
+    case = setup_case_from_data_file(
+        GeoEnergyIO.test_input_file_path("SPE1", "SPE1.DATA"); skip_wells = true)
+    model = reservoir_model(case.model)
+    density = [1000.0 1000.0; 800.0 800.0; 100.0 1.0]
+    depth = [-10.0, -8.0]
+    pressure = [1.0e7, 1.0e7 + 100.0*JutulDarcy.gravity_constant*2]
+    linear = Jutul.NFVM.NFVMLinearDiscretization(1.0e-12; left = 1, right = 2)
+    tpfa = Jutul.TPFA(1, 2, 1)
+    for saturation in ([0.1 0.2; 0.4 0.8; 0.5 0.0],
+            [0.1 0.2; 0.9 0.8; 0.0 0.0]), has_pc in (false, true)
+        state = (Pressure = pressure, PhaseMassDensities = density,
+            Saturations = saturation, AdjustedCellDepths = depth,
+            Transmissibilities = [1.0e-12],
+            TwoPointGravityDifference = [JutulDarcy.gravity_constant*(depth[1] - depth[2])])
+        if has_pc
+            state = merge(state, (CapillaryPressure = [1000.0 2000.0; 200.0 500.0],))
+        end
+        flux(s, disc) = collect(JutulDarcy.darcy_permeability_potential_differences(
+            1, s, model, nothing, disc, nothing))
+        reference = flux(state, tpfa)
+        density_jacobian = ForwardDiff.jacobian(vec(density)) do rho
+            return flux(merge(state, (PhaseMassDensities = reshape(rho, size(density)),)), tpfa)
+        end
+        saturation_jacobian = ForwardDiff.jacobian(vec(saturation)) do s
+            return flux(merge(state, (Saturations = reshape(s, size(saturation)),)), tpfa)
+        end
+        for disc in (linear,
+                Jutul.NFVM.NFVMNonLinearDiscretization(linear, linear; scheme = :ntpfa),
+                Jutul.NFVM.NFVMNonLinearDiscretization(linear, linear; scheme = :nmpfa))
+            @test flux(state, disc) ≈ reference rtol = 1.0e-10 atol = 1.0e-18
+            @test ForwardDiff.jacobian(rho -> flux(merge(state,
+                (PhaseMassDensities = reshape(rho, size(density)),)), disc), vec(density)) ≈ density_jacobian
+            @test ForwardDiff.jacobian(s -> flux(merge(state,
+                (Saturations = reshape(s, size(saturation)),)), disc), vec(saturation)) ≈ saturation_jacobian
+        end
     end
 end
 

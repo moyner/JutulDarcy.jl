@@ -13,31 +13,28 @@ function darcy_permeability_potential_differences(
         get_kval(c) = @inbounds K_mul[c]
         m = face_average(get_kval, mpfa)
     end
-    pot = state.PhasePotentials
-    dens = state.PhaseMassDensities
+    pressure = state.Pressure
+    pc, ref_index = capillary_pressure(model, state)
     z = state.AdjustedCellDepths
-    # grad(p - rho g z) = grad(p) - grad(rho) g z - rho g grad(z)
-    # -> grad(p) - rho g grad(z) = grad(p - rho g z) + grad(rho) g z
     l, r = Jutul.cell_pair(mpfa)
     z_avg = (z[l] + z[r])/2.0
-    q = map(ph -> nfvm_potential_difference(pot, dens, z_avg, mpfa, ph, m), phases)
-    return q
-end
-
-function nfvm_potential_difference(pot, dens, z_avg, mpfa, phase, m = 1.0)
-    g = gravity_constant
-    ∇pot = Jutul.NFVM.evaluate_flux(pot, mpfa, phase)
-    ∇rho = Jutul.NFVM.evaluate_flux(dens, mpfa, phase)
-    return -m*(∇pot + ∇rho*g*z_avg)
-end
-
-function nfvm_potential_difference(pot, dens, z_avg, mpfa::Jutul.NFVM.NFVMNonLinearDiscretization, phase, m = 1.0)
-    # The product-rule correction must use the same linear combination of
-    # half-face fluxes as the potential to preserve gravity balance.
-    weights = Jutul.NFVM.nonlinear_flux_weights(pot, mpfa, phase)
-    ∇pot = Jutul.NFVM.evaluate_flux(pot, mpfa, phase; weights = weights)
-    ∇rho = Jutul.NFVM.evaluate_flux(dens, mpfa, phase; weights = weights)
-    return -m*(∇pot + ∇rho*gravity_constant*z_avg)
+    function phase_flux(phase)
+        # Use the same phase-density average as TPFA, including the
+        # saturation weighting needed when a phase is absent in one cell.
+        rho_face = face_average_density(model, state, mpfa, phase)
+        @inline function face_potential(cell, ph)
+            @inbounds p = pressure[cell]
+            if !isnothing(pc) && phase != ref_index
+                pos = phase - (phase > ref_index)
+                @inbounds p += pc[pos, cell]
+            end
+            # A local gravity reference keeps nonlinear weights independent
+            # of the arbitrary origin of AdjustedCellDepths.
+            @inbounds return p - gravity_constant*rho_face*(z[cell] - z_avg)
+        end
+        return -m*Jutul.NFVM.evaluate_flux(face_potential, mpfa, phase)
+    end
+    return map(phase_flux, phases)
 end
 
 @inline function Jutul.gradient(F, hf::Jutul.NFVM.NFVMDiscretization)
