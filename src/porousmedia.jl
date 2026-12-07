@@ -297,8 +297,14 @@ function discretized_domain_tpfv_flow(domain::Jutul.DataDomain;
             else
                 K = domain[:permeability]
                 g = UnstructuredMesh(g)
-                T_base = reservoir_transmissibility(domain)
-                T_geometry = reservoir_transmissibility(domain; apply_modifiers = false)
+                # NFVM reconstructs Cartesian tensors. Fallback conductances and
+                # modifier ratios must use the same permeability convention.
+                version = ifelse(kgrad == :test_tpfa, missing, :xyz)
+                if kgrad != :test_tpfa && get(domain, :ijk_permeability, false)
+                    @warn "NFVM uses Cartesian permeability tensors; IJK transmissibilities are unsupported. Set use_ijk_trans = false for a consistent Cartesian deck setup."
+                end
+                T_base = reservoir_transmissibility(domain; version = version)
+                T_geometry = reservoir_transmissibility(domain; version = version, apply_modifiers = false)
                 face_multipliers = get(domain, :transmissibility_multiplier, ones(length(T_base)))
                 face_overrides = get(domain, :transmissibility_override, fill(NaN, length(T_base)))
                 multipliers = map(eachindex(T_base)) do face
