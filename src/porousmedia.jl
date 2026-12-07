@@ -314,8 +314,18 @@ function discretized_domain_tpfv_flow(domain::Jutul.DataDomain;
                         return modified/geometric
                     end
                 end
+                geometry = (
+                    cell_centroids = domain[:cell_centroids],
+                    face_centroids = domain[:face_centroids],
+                    normals = domain[:normals],
+                    areas = domain[:areas],
+                    boundary_centroids = domain[:boundary_centroids],
+                    boundary_normals = domain[:boundary_normals],
+                    boundary_areas = domain[:boundary_areas]
+                )
                 kgrad = Jutul.NFVM.ntpfa_decompose_faces(g, K, kgrad;
-                    tpfa_trans = T_base, decomposition_multipliers = multipliers)
+                    tpfa_trans = T_base, decomposition_multipliers = multipliers,
+                    geometry = geometry)
             end
         else
             @assert isnothing(kgrad) || kgrad isa AbstractVector

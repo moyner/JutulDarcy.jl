@@ -141,3 +141,57 @@ end
         end
     end
 end
+
+@testset "NFVM preserves independent sealed regions" begin
+    cartesian = CartesianMesh((6, 6), (6.0, 6.0))
+    mesh = UnstructuredMesh(cartesian)
+    for i in eachindex(mesh.node_points)
+        x, y = mesh.node_points[i]
+        mesh.node_points[i] = (x + 0.4*y, y)
+    end
+    nc = number_of_cells(mesh)
+    domain = reservoir_domain(mesh;
+        permeability = repeat(1.0e-12 .* [2.0, 0.5, 1.0], 1, nc))
+    region = [cell_ijk(cartesian, cell)[1] <= 3 for cell in 1:nc]
+    multipliers = [ifelse(region[left] == region[right], 1.0, 0.0)
+        for (left, right) in mesh.faces.neighbors]
+    domain[:transmissibility_multiplier, Faces()] = multipliers
+    pressure = ifelse.(region, 1.0e7, 2.0e7)
+    for scheme in (:avgmpfa, :ntpfa)
+        model = setup_reservoir_model(domain, SinglePhaseSystem();
+            kgrad = scheme, block_backend = false)
+        state0 = setup_reservoir_state(model; Pressure = pressure)
+        result = simulate_reservoir(state0, model, [si_unit(:day)];
+            info_level = -1, error_on_incomplete = true)
+        @test length(result.states) == 1
+        @test maximum(abs, result.states[1][:Pressure] - pressure) < 1.0e-3
+    end
+end
+
+@testset "NFVM uses data-domain geometry" begin
+    mesh = CartesianMesh((6, 6), (6.0, 6.0))
+    domain = reservoir_domain(mesh; permeability = 1.0e-12)
+    centers = domain[:cell_centroids]
+    for cell in axes(centers, 2)
+        centers[1, cell] += 0.2*sin(centers[1, cell])*sin(centers[2, cell])
+    end
+    pressure = 1.0e7 .+ 1.0e6 .* vec(centers[1, :])
+    state = (Pressure = pressure, PhasePotentials = reshape(pressure, 1, :),
+        PhaseMassDensities = ones(1, length(pressure)),
+        AdjustedCellDepths = zeros(length(pressure)))
+    faces = filter(1:number_of_faces(mesh)) do face
+        left, right = domain[:neighbors][:, face]
+        return 1 < cell_ijk(mesh, left)[1] < 6 && 1 < cell_ijk(mesh, right)[1] < 6
+    end
+    for scheme in (:avgmpfa, :ntpfa)
+        reservoir = reservoir_model(setup_reservoir_model(domain, SinglePhaseSystem();
+            kgrad = scheme, block_backend = false))
+        discretization = reservoir.domain.discretizations.mass_flow.kgrad
+        for face in faces
+            expected = -1.0e-6*domain[:areas][face]*domain[:normals][1, face]
+            flux = only(JutulDarcy.darcy_permeability_potential_differences(
+                face, state, reservoir, nothing, discretization[face], nothing))
+            @test flux ≈ expected atol = 1.0e-18
+        end
+    end
+end
