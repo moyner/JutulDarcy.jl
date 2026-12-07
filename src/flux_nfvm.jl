@@ -7,13 +7,12 @@ function darcy_permeability_potential_differences(
         upw,
         phases = eachphase(model.system)
     ) where {D<:Jutul.NFVM.NFVMDiscretization}
-    pc, ref_index = capillary_pressure(model, state)
-    p = state.Pressure
-    # if haskey(state, :PermeabilityMultiplier)
-    #     K_mul = state.PermeabilityMultiplier
-    #     m = face_average(c -> @inbounds K_mul[c], mpfa)
-    # end
     m = 1.0
+    if haskey(state, :PermeabilityMultiplier)
+        K_mul = state.PermeabilityMultiplier
+        get_kval(c) = @inbounds K_mul[c]
+        m = face_average(get_kval, mpfa)
+    end
     pot = state.PhasePotentials
     dens = state.PhaseMassDensities
     z = state.AdjustedCellDepths
@@ -30,6 +29,15 @@ function nfvm_potential_difference(pot, dens, z_avg, mpfa, phase, m = 1.0)
     ∇pot = Jutul.NFVM.evaluate_flux(pot, mpfa, phase)
     ∇rho = Jutul.NFVM.evaluate_flux(dens, mpfa, phase)
     return -m*(∇pot + ∇rho*g*z_avg)
+end
+
+function nfvm_potential_difference(pot, dens, z_avg, mpfa::Jutul.NFVM.NFVMNonLinearDiscretization, phase, m = 1.0)
+    # The product-rule correction must use the same linear combination of
+    # half-face fluxes as the potential to preserve gravity balance.
+    weights = Jutul.NFVM.nonlinear_flux_weights(pot, mpfa, phase)
+    ∇pot = Jutul.NFVM.evaluate_flux(pot, mpfa, phase; weights = weights)
+    ∇rho = Jutul.NFVM.evaluate_flux(dens, mpfa, phase; weights = weights)
+    return -m*(∇pot + ∇rho*gravity_constant*z_avg)
 end
 
 @inline function Jutul.gradient(F, hf::Jutul.NFVM.NFVMDiscretization)
@@ -56,7 +64,7 @@ function Jutul.get_dependencies(pot::PhasePotentials, model)
     return tuple(deps...)
 end
 
-function update_secondary_variable!(pot, pot_def::PhasePotentials, model, state, ix = entity_eachindex(kr))
+function update_secondary_variable!(pot, pot_def::PhasePotentials, model, state, ix = entity_eachindex(pot))
     pc, ref_index = capillary_pressure(model, state)
     AdjustedCellDepths = state.AdjustedCellDepths
     Pressure = state.Pressure

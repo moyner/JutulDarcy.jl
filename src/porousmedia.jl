@@ -298,7 +298,24 @@ function discretized_domain_tpfv_flow(domain::Jutul.DataDomain;
                 K = domain[:permeability]
                 g = UnstructuredMesh(g)
                 T_base = reservoir_transmissibility(domain)
-                kgrad = Jutul.NFVM.ntpfa_decompose_faces(g, K, kgrad, tpfa_trans = T_base)
+                T_geometry = reservoir_transmissibility(domain; apply_modifiers = false)
+                face_multipliers = get(domain, :transmissibility_multiplier, ones(length(T_base)))
+                face_overrides = get(domain, :transmissibility_override, fill(NaN, length(T_base)))
+                multipliers = map(eachindex(T_base)) do face
+                    modified = T_base[face]
+                    geometric = T_geometry[face]
+                    if iszero(geometric)
+                        if isfinite(face_overrides[face]) || !iszero(modified)
+                            # A prescribed conductance cannot rescale a zero baseline.
+                            return missing
+                        end
+                        return face_multipliers[face]
+                    else
+                        return modified/geometric
+                    end
+                end
+                kgrad = Jutul.NFVM.ntpfa_decompose_faces(g, K, kgrad;
+                    tpfa_trans = T_base, decomposition_multipliers = multipliers)
             end
         else
             @assert isnothing(kgrad) || kgrad isa AbstractVector

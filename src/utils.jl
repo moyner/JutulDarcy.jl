@@ -2633,8 +2633,11 @@ a diagonal tensor aligned with the logical grid directions. The latter choice is
 only meaningful for a diagonal tensor. The `:ijk` option will be automatically
 selected automatically if the `:ijk_permeability` flag is set in the domain
 (`d[:ijk_permeability, NoEntity()] = true`).
+
+Set `apply_modifiers = false` to compute geometric transmissibilities before
+net-to-gross, face multipliers, overrides, aquifers and NNC transmissibilities.
 """
-function reservoir_transmissibility(d::DataDomain; version = missing)
+function reservoir_transmissibility(d::DataDomain; version = missing, apply_modifiers = true)
     if ismissing(version)
         if get(d, :ijk_permeability, false)
             version = :ijk
@@ -2722,6 +2725,9 @@ function reservoir_transmissibility(d::DataDomain; version = missing)
     nf = number_of_faces(d)
     fig_negative_trans!(T_hf, faces)
     fix_bad_trans!(T_hf, faces)
+    if !apply_modifiers
+        return compute_face_trans(T_hf, N)
+    end
     if haskey(d, :net_to_gross)
         # Net to gross applies to vertical trans only
         otag = get_mesh_entity_tag(g, Faces(), :orientation, throw = false)
