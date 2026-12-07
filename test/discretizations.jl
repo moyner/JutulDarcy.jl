@@ -3,6 +3,14 @@ using Jutul
 import JutulDarcy: ForwardDiff, reservoir_transmissibility
 
 @testset "NFVM permeability multipliers and phase potentials" begin
+    function repeated_phase_flux(state, model, disc)
+        total = 0.0
+        for _ in 1:100
+            total += sum(JutulDarcy.darcy_permeability_potential_differences(
+                1, state, model, nothing, disc, nothing))
+        end
+        return total
+    end
     mesh = CartesianMesh((3, 3), (1.0, 1.0))
     domain = reservoir_domain(mesh; permeability = 1.0)
     for scheme in (:avgmpfa, :ntpfa)
@@ -18,6 +26,8 @@ import JutulDarcy: ForwardDiff, reservoir_transmissibility
             1, s, reservoir, nothing, disc, nothing))
         base_flux = flux(state)
         @test !iszero(base_flux)
+        repeated_phase_flux(state, reservoir, disc)
+        @test (@allocated repeated_phase_flux(state, reservoir, disc)) < 1024
         for multiplier in (0.0, 2.0)
             scaled = merge(state, (PermeabilityMultiplier = fill(multiplier, length(pressure)),))
             @test flux(scaled) ≈ multiplier*base_flux

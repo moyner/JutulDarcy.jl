@@ -7,11 +7,12 @@ function darcy_permeability_potential_differences(
         upw,
         phases = eachphase(model.system)
     ) where {D<:Jutul.NFVM.NFVMDiscretization}
-    m = 1.0
-    if haskey(state, :PermeabilityMultiplier)
+    m = if haskey(state, :PermeabilityMultiplier)
         K_mul = state.PermeabilityMultiplier
         get_kval(c) = @inbounds K_mul[c]
-        m = face_average(get_kval, mpfa)
+        face_average(get_kval, mpfa)
+    else
+        1.0
     end
     pressure = state.Pressure
     pc, ref_index = capillary_pressure(model, state)
