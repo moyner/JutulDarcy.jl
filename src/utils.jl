@@ -2636,8 +2636,10 @@ selected automatically if the `:ijk_permeability` flag is set in the domain
 
 Set `apply_modifiers = false` to compute geometric transmissibilities before
 net-to-gross, face multipliers, overrides, aquifers and NNC transmissibilities.
+Set `apply_net_to_gross = true` together with `apply_modifiers = false` to retain
+the half-face net-to-gross scaling while excluding the other modifiers.
 """
-function reservoir_transmissibility(d::DataDomain; version = missing, apply_modifiers = true)
+function reservoir_transmissibility(d::DataDomain; version = missing, apply_modifiers = true, apply_net_to_gross = apply_modifiers)
     if ismissing(version)
         if get(d, :ijk_permeability, false)
             version = :ijk
@@ -2725,33 +2727,13 @@ function reservoir_transmissibility(d::DataDomain; version = missing, apply_modi
     nf = number_of_faces(d)
     fig_negative_trans!(T_hf, faces)
     fix_bad_trans!(T_hf, faces)
+    if apply_net_to_gross && haskey(d, :net_to_gross)
+        # Net to gross applies to vertical trans only
+        face_is_vertical = reservoir_vertical_faces(d)
+        apply_ntg!(T_hf, d[:net_to_gross], facepos, face_is_vertical)
+    end
     if !apply_modifiers
         return compute_face_trans(T_hf, N)
-    end
-    if haskey(d, :net_to_gross)
-        # Net to gross applies to vertical trans only
-        otag = get_mesh_entity_tag(g, Faces(), :orientation, throw = false)
-        if !ismissing(otag)
-            # Use tags if provided
-            face_is_vertical = map(1:nf) do face
-                return mesh_entity_has_tag(g, Faces(), :orientation, :vertical, face)
-            end
-        elseif g isa CartesianMesh
-            # Cartesian mesh is simple
-            k_index = map(c -> cell_ijk(g, c), 1:nc)
-            face_is_vertical = map(1:nf) do face
-                l, r = N[:, face]
-                return k_index[l] == k_index[r]
-            end
-        else
-            # Fall back to normals
-            normals = d[:normals]
-            face_is_vertical = map(1:nf) do face
-                nx, ny, nz = normals[:, face]
-                return abs(nz) < max(abs(nx), abs(ny))
-            end
-        end
-        apply_ntg!(T_hf, d[:net_to_gross], facepos, face_is_vertical)
     end
     T = compute_face_trans(T_hf, N)
     if haskey(d, :transmissibility_multiplier, Faces())
@@ -2799,6 +2781,47 @@ function reservoir_transmissibility(d::DataDomain; version = missing, apply_modi
         end
     end
     return T
+end
+
+function reservoir_vertical_faces(d::DataDomain, entity = Faces())
+    g = physical_representation(d)
+    normal_key = ifelse(entity isa BoundaryFaces, :boundary_normals, :normals)
+    normals = d[normal_key]
+    nf = size(normals, 2)
+    if size(normals, 1) < 3
+        return trues(nf)
+    end
+    orientation = get_mesh_entity_tag(g, entity, :orientation, throw = false)
+    if !ismissing(orientation)
+        return [mesh_entity_has_tag(g, entity, :orientation, :vertical, f) for f in 1:nf]
+    elseif g isa CartesianMesh && entity isa Faces
+        return [cell_ijk(g, l)[3] == cell_ijk(g, r)[3] for (l, r) in eachcol(d[:neighbors])]
+    end
+    return [abs(normals[3, f]) < max(abs(normals[1, f]), abs(normals[2, f])) for f in 1:nf]
+end
+
+function nfvm_net_to_gross_multipliers(d::DataDomain)
+    if !haskey(d, :net_to_gross)
+        return nothing, nothing
+    end
+    # Match the TPFA convention: NTG scales each cell-side conductivity on
+    # vertical faces, before combining the two half-face resistances.
+    ntg = d[:net_to_gross]
+    N = d[:neighbors]
+    interior = ones(eltype(ntg), 2, size(N, 2))
+    boundary = ones(eltype(ntg), length(d[:boundary_neighbors]))
+    for (face, vertical) in enumerate(reservoir_vertical_faces(d))
+        if vertical
+            interior[1, face] = ntg[N[1, face]]
+            interior[2, face] = ntg[N[2, face]]
+        end
+    end
+    for (face, vertical) in enumerate(reservoir_vertical_faces(d, BoundaryFaces()))
+        if vertical
+            boundary[face] = ntg[d[:boundary_neighbors][face]]
+        end
+    end
+    return interior, boundary
 end
 
 function set_aquifer_transmissibilities!(T, mesh, perm, ntg, aquifers, cell_centroids, bnd_centroids, bnd_neighbors, bnd_areas)

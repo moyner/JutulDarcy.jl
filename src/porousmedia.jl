@@ -304,20 +304,23 @@ function discretized_domain_tpfv_flow(domain::Jutul.DataDomain;
                     @warn "NFVM uses Cartesian permeability tensors; IJK transmissibilities are unsupported. Set use_ijk_trans = false for a consistent Cartesian deck setup."
                 end
                 T_base = reservoir_transmissibility(domain; version = version)
-                T_geometry = reservoir_transmissibility(domain; version = version, apply_modifiers = false)
+                T_bulk = reservoir_transmissibility(domain; version = version,
+                    apply_modifiers = false, apply_net_to_gross = true)
+                half_multipliers, boundary_multipliers = nfvm_net_to_gross_multipliers(domain)
                 face_multipliers = get(domain, :transmissibility_multiplier, ones(length(T_base)))
                 face_overrides = get(domain, :transmissibility_override, fill(NaN, length(T_base)))
                 multipliers = map(eachindex(T_base)) do face
                     modified = T_base[face]
-                    geometric = T_geometry[face]
-                    if iszero(geometric)
+                    bulk = T_bulk[face]
+                    if iszero(bulk)
                         if isfinite(face_overrides[face]) || !iszero(modified)
                             # A prescribed conductance cannot rescale a zero baseline.
                             return missing
                         end
                         return face_multipliers[face]
                     else
-                        return modified/geometric
+                        # NTG is already included in the half-face conductivities.
+                        return modified/bulk
                     end
                 end
                 geometry = (
@@ -331,6 +334,8 @@ function discretized_domain_tpfv_flow(domain::Jutul.DataDomain;
                 )
                 kgrad = Jutul.NFVM.ntpfa_decompose_faces(g, K, kgrad;
                     tpfa_trans = T_base, decomposition_multipliers = multipliers,
+                    half_face_multipliers = half_multipliers,
+                    boundary_multipliers = boundary_multipliers,
                     geometry = geometry)
             end
         else

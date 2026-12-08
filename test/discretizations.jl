@@ -1,5 +1,6 @@
 using Test, JutulDarcy
 using Jutul
+using LinearAlgebra
 import JutulDarcy: ForwardDiff, reservoir_transmissibility
 
 @testset "NFVM permeability multipliers and phase potentials" begin
@@ -38,6 +39,113 @@ import JutulDarcy: ForwardDiff, reservoir_transmissibility
         potential = similar(state.PhasePotentials)
         JutulDarcy.update_secondary_variable!(potential, JutulDarcy.PhasePotentials(), reservoir, state)
         @test potential == state.PhasePotentials
+    end
+end
+
+@testset "Net-to-gross half-face conductivities" begin
+    for dims in ((3, 3), (3, 3, 2))
+        cartesian = CartesianMesh(dims)
+        for mesh in (cartesian, UnstructuredMesh(cartesian))
+            domain = reservoir_domain(mesh; permeability = 1.0)
+            geometric = reservoir_transmissibility(domain)
+            domain[:net_to_gross, Cells()] = fill(0.2, number_of_cells(mesh))
+            vertical = JutulDarcy.reservoir_vertical_faces(domain)
+            if length(dims) == 3
+                @test any(vertical) && any(.!vertical)
+            else
+                @test all(vertical)
+            end
+            expected = geometric .* ifelse.(vertical, 0.2, 1.0)
+            @test reservoir_transmissibility(domain) ≈ expected
+            @test reservoir_transmissibility(domain; apply_modifiers = false) ≈ geometric
+            domain[:transmissibility_multiplier, Faces()] = fill(0.25, length(geometric))
+            @test reservoir_transmissibility(domain) ≈ 0.25 .* expected
+            @test reservoir_transmissibility(domain; apply_modifiers = false,
+                apply_net_to_gross = true) ≈ expected
+        end
+    end
+end
+
+@testset "NFVM net-to-gross matches equivalent bulk permeability" begin
+    cartesian = CartesianMesh((6, 6, 4), (6.0, 6.0, 4.0))
+    mesh = UnstructuredMesh(cartesian)
+    for i in eachindex(mesh.node_points)
+        x, y, z = mesh.node_points[i]
+        mesh.node_points[i] = (x + 0.4*y, y, z)
+    end
+    nc = number_of_cells(mesh)
+    geometry = tpfv_geometry(mesh)
+    gradient = [1.0, 0.3, 0.7]
+    affine = 10.0 .+ vec(gradient'*geometry.cell_centroids)
+    interior(cell) = all(1 < i < n for (i, n) in zip(cell_ijk(cartesian, cell), (6, 6, 4)))
+    faces = [f for (f, (l, r)) in enumerate(mesh.faces.neighbors) if interior(l) && interior(r)]
+    for heterogeneous in (false, true), fault in (false, true)
+        ntg = fill(0.1, nc)
+        if heterogeneous
+            ntg .= [0.1 + 0.1*mod(c, 7) for c in 1:nc]
+        end
+        domain = reservoir_domain(mesh; permeability = repeat([2.0, 1.0, 0.1], 1, nc))
+        domain[:net_to_gross, Cells()] = ntg
+        equivalent = reservoir_domain(mesh;
+            permeability = permutedims(hcat(2 .* ntg, ntg, fill(0.1, nc))))
+        if fault
+            multipliers = [ifelse(cell_ijk(cartesian, l)[1] <= 3 < cell_ijk(cartesian, r)[1], 0.25, 1.0)
+                for (l, r) in mesh.faces.neighbors]
+            domain[:transmissibility_multiplier, Faces()] = multipliers
+            equivalent[:transmissibility_multiplier, Faces()] = copy(multipliers)
+        end
+        @test reservoir_transmissibility(domain) ≈ reservoir_transmissibility(equivalent)
+        for scheme in (:avgmpfa, :ntpfa)
+            a = JutulDarcy.discretized_domain_tpfv_flow(domain; kgrad = scheme).discretizations.mass_flow.kgrad
+            b = JutulDarcy.discretized_domain_tpfv_flow(equivalent; kgrad = scheme).discretizations.mass_flow.kgrad
+            for pressure in (affine, 20.0 .+ sin.(collect(1:nc)))
+                qa = [Jutul.NFVM.evaluate_flux(pressure, disc, 1) for disc in a]
+                qb = [Jutul.NFVM.evaluate_flux(pressure, disc, 1) for disc in b]
+                @test qa ≈ qb atol = 1.0e-12
+                if !heterogeneous && !fault && pressure === affine
+                    exact = [geometry.areas[f]*dot(geometry.normals[:, f], [0.2, 0.03, 0.07]) for f in faces]
+                    @test qa[faces] ≈ exact atol = 1.0e-12
+                end
+            end
+        end
+    end
+end
+
+@testset "NFVM zero net-to-gross and explicit connectors" begin
+    cartesian = CartesianMesh((5, 5), (5.0, 5.0))
+    mesh = UnstructuredMesh(cartesian)
+    for i in eachindex(mesh.node_points)
+        x, y = mesh.node_points[i]
+        mesh.node_points[i] = (x + 0.4*y, y)
+    end
+    nc = number_of_cells(mesh)
+    domain = reservoir_domain(mesh; permeability = 1.0)
+    center = cell_index(cartesian, (3, 3))
+    ntg = ones(nc)
+    ntg[center] = 0.0
+    domain[:net_to_gross, Cells()] = ntg
+    pressure = fill(10.0, nc)
+    pressure[center] = 20.0
+    target = first(mesh.faces.cells_to_faces[center])
+    for scheme in (:avgmpfa, :ntpfa), override in (false, true)
+        modified = deepcopy(domain)
+        if override
+            values = fill(NaN, number_of_faces(mesh))
+            values[target] = 2.0
+            modified[:transmissibility_override, Faces()] = values
+        end
+        discs = JutulDarcy.discretized_domain_tpfv_flow(modified; kgrad = scheme).discretizations.mass_flow.kgrad
+        for (face, disc) in enumerate(discs)
+            l, r = Jutul.cell_pair(disc)
+            expected = 0.0
+            if override && face == target
+                expected = 2.0*(pressure[r] - pressure[l])
+            end
+            @test Jutul.NFVM.evaluate_flux(pressure, disc, 1) ≈ expected atol = 1.0e-12
+            if l != center && r != center
+                @test !(center in Jutul.discretization_stencil(disc, Cells()))
+            end
+        end
     end
 end
 
@@ -280,6 +388,38 @@ end
             flux = only(JutulDarcy.darcy_permeability_potential_differences(
                 face, state, reservoir, nothing, discretization[face], nothing))
             @test flux ≈ expected atol = 1.0e-18
+        end
+    end
+end
+
+@testset "NFVM exact flux across a net-to-gross jump" begin
+    cartesian = CartesianMesh((8, 6, 4), (8.0, 6.0, 4.0))
+    mesh = UnstructuredMesh(cartesian)
+    for i in eachindex(mesh.node_points)
+        x, y, z = mesh.node_points[i]
+        mesh.node_points[i] = (x + 0.4*y, y, z)
+    end
+    nc = number_of_cells(mesh)
+    geometry = tpfv_geometry(mesh)
+    ntg = [ifelse(cell_ijk(cartesian, c)[1] > 4, 0.7, 0.01) for c in 1:nc]
+    domain = reservoir_domain(mesh; permeability = repeat([2.0, 1.0, 0.1], 1, nc))
+    domain[:net_to_gross, Cells()] = ntg
+    normal = normalize([1.0, -0.4, 0.0])
+    tangent_gradient = 0.3 .* normalize([0.4, 1.0, 0.0]) + [0.0, 0.0, 0.2]
+    normal_flux = 0.17
+    effective = [Diagonal([2*m, m, 0.1]) for m in ntg]
+    gradients = [tangent_gradient + normal .* (
+        (normal_flux - dot(normal, K*tangent_gradient))/dot(normal, K*normal)) for K in effective]
+    # Pressure is continuous and the normal flux is constant at the interface.
+    pressure = [1000.0 + dot(gradients[c], geometry.cell_centroids[:, c] - [4.0, 0.0, 0.0]) for c in 1:nc]
+    interior(cell) = all(1 < i < n for (i, n) in zip(cell_ijk(cartesian, cell), (8, 6, 4)))
+    faces = [f for (f, (l, r)) in enumerate(mesh.faces.neighbors) if interior(l) && interior(r)]
+    for scheme in (:avgmpfa, :ntpfa)
+        discs = JutulDarcy.discretized_domain_tpfv_flow(domain; kgrad = scheme).discretizations.mass_flow.kgrad
+        for f in faces
+            left, _ = mesh.faces.neighbors[f]
+            expected = geometry.areas[f]*dot(geometry.normals[:, f], effective[left]*gradients[left])
+            @test Jutul.NFVM.evaluate_flux(pressure, discs[f], 1) ≈ expected atol = 1.0e-12
         end
     end
 end
