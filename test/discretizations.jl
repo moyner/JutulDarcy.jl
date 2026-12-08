@@ -14,7 +14,7 @@ import JutulDarcy: ForwardDiff, reservoir_transmissibility
     end
     mesh = CartesianMesh((3, 3), (1.0, 1.0))
     domain = reservoir_domain(mesh; permeability = 1.0)
-    for scheme in (:avgmpfa, :ntpfa)
+    for scheme in (:avgmpfa, :wavgmpfa, :ntpfa)
         model = setup_reservoir_model(domain, SinglePhaseSystem();
             kgrad = scheme, block_backend = false)
         reservoir = reservoir_model(model)
@@ -95,7 +95,7 @@ end
             equivalent[:transmissibility_multiplier, Faces()] = copy(multipliers)
         end
         @test reservoir_transmissibility(domain) ≈ reservoir_transmissibility(equivalent)
-        for scheme in (:avgmpfa, :ntpfa)
+        for scheme in (:avgmpfa, :wavgmpfa, :ntpfa)
             a = JutulDarcy.discretized_domain_tpfv_flow(domain; kgrad = scheme).discretizations.mass_flow.kgrad
             b = JutulDarcy.discretized_domain_tpfv_flow(equivalent; kgrad = scheme).discretizations.mass_flow.kgrad
             for pressure in (affine, 20.0 .+ sin.(collect(1:nc)))
@@ -127,7 +127,7 @@ end
     pressure = fill(10.0, nc)
     pressure[center] = 20.0
     target = first(mesh.faces.cells_to_faces[center])
-    for scheme in (:avgmpfa, :ntpfa), override in (false, true)
+    for scheme in (:avgmpfa, :wavgmpfa, :ntpfa), override in (false, true)
         modified = deepcopy(domain)
         if override
             values = fill(NaN, number_of_faces(mesh))
@@ -298,7 +298,7 @@ end
     state = (Pressure = pressure, PhasePotentials = reshape(pressure, 1, :),
         PhaseMassDensities = ones(1, length(pressure)),
         AdjustedCellDepths = zeros(length(pressure)))
-    for scheme in (:avgmpfa, :ntpfa)
+    for scheme in (:avgmpfa, :wavgmpfa, :ntpfa)
         for override in (false, true)
             modified = deepcopy(domain)
             modified[:transmissibility_multiplier, Faces()] = zeros(number_of_faces(mesh))
@@ -321,7 +321,7 @@ end
 @testset "Discretizations" begin
     pth = JutulDarcy.GeoEnergyIO.test_input_file_path("SPE1", "SPE1.DATA")
     subs = 1:2
-    for kgrad in [:tpfa, :tpfa_test, :avgmpfa, :ntpfa]
+    for kgrad in [:tpfa, :tpfa_test, :avgmpfa, :wavgmpfa, :ntpfa]
         for upw in [:spu, :weno]
             @testset "$kgrad-$upw" begin
                 case = setup_case_from_data_file(pth,
@@ -353,7 +353,7 @@ end
         for (left, right) in mesh.faces.neighbors]
     domain[:transmissibility_multiplier, Faces()] = multipliers
     pressure = ifelse.(region, 1.0e7, 2.0e7)
-    for scheme in (:avgmpfa, :ntpfa)
+    for scheme in (:avgmpfa, :wavgmpfa, :ntpfa)
         model = setup_reservoir_model(domain, SinglePhaseSystem();
             kgrad = scheme, block_backend = false)
         state0 = setup_reservoir_state(model; Pressure = pressure)
@@ -379,7 +379,7 @@ end
         left, right = domain[:neighbors][:, face]
         return 1 < cell_ijk(mesh, left)[1] < 6 && 1 < cell_ijk(mesh, right)[1] < 6
     end
-    for scheme in (:avgmpfa, :ntpfa)
+    for scheme in (:avgmpfa, :wavgmpfa, :ntpfa)
         reservoir = reservoir_model(setup_reservoir_model(domain, SinglePhaseSystem();
             kgrad = scheme, block_backend = false))
         discretization = reservoir.domain.discretizations.mass_flow.kgrad
@@ -414,7 +414,7 @@ end
     pressure = [1000.0 + dot(gradients[c], geometry.cell_centroids[:, c] - [4.0, 0.0, 0.0]) for c in 1:nc]
     interior(cell) = all(1 < i < n for (i, n) in zip(cell_ijk(cartesian, cell), (8, 6, 4)))
     faces = [f for (f, (l, r)) in enumerate(mesh.faces.neighbors) if interior(l) && interior(r)]
-    for scheme in (:avgmpfa, :ntpfa)
+    for scheme in (:avgmpfa, :wavgmpfa, :ntpfa)
         discs = JutulDarcy.discretized_domain_tpfv_flow(domain; kgrad = scheme).discretizations.mass_flow.kgrad
         for f in faces
             left, _ = mesh.faces.neighbors[f]
@@ -422,4 +422,72 @@ end
             @test Jutul.NFVM.evaluate_flux(pressure, discs[f], 1) ≈ expected atol = 1.0e-12
         end
     end
+end
+
+@testset "Cartesian net-to-gross uses one symmetric cell tensor" begin
+    cartesian = CartesianMesh((6, 6, 4), (6.0, 6.0, 4.0))
+    mesh = UnstructuredMesh(cartesian)
+    for i in eachindex(mesh.node_points)
+        x, y, z = mesh.node_points[i]
+        mesh.node_points[i] = (x, y, z + 0.05*x + 0.03*y)
+    end
+    nc = number_of_cells(mesh)
+    geometry = tpfv_geometry(mesh)
+    raw = Diagonal([1.0, 2.0, 0.001])
+    m = 0.1
+    effective = Diagonal([m, 2*m, 0.001])
+    domain = reservoir_domain(mesh; permeability = repeat(diag(raw), 1, nc))
+    original = copy(domain[:permeability])
+    @test JutulDarcy.net_to_gross_permeability(domain) === domain[:permeability]
+    domain[:net_to_gross, Cells()] = fill(m, nc)
+    equivalent = reservoir_domain(mesh; permeability = repeat(diag(effective), 1, nc))
+    @test domain[:permeability] == original
+    @test reservoir_transmissibility(domain; version = :xyz) ≈ reservoir_transmissibility(equivalent; version = :xyz)
+    @test JutulDarcy.net_to_gross_permeability(domain) ≈ equivalent[:permeability]
+    # This affine flux must represent the same SPD tensor on every face,
+    # including the tilted top/bottom faces with nonzero horizontal normals.
+    gradient = [1.0, 0.3, 0.7]
+    pressure = 10.0 .+ vec(gradient'*geometry.cell_centroids)
+    interior(c) = all(1 < i < n for (i, n) in zip(cell_ijk(cartesian, c), (6, 6, 4)))
+    faces = [f for (f, (l, r)) in enumerate(mesh.faces.neighbors) if interior(l) && interior(r)]
+    @test !isempty(faces)
+    for scheme in (:avgmpfa, :wavgmpfa, :ntpfa)
+        discs = JutulDarcy.discretized_domain_tpfv_flow(domain; kgrad = scheme).discretizations.mass_flow.kgrad
+        for f in faces
+            expected = geometry.areas[f]*dot(geometry.normals[:, f], effective*gradient)
+            @test Jutul.NFVM.evaluate_flux(pressure, discs[f], 1) ≈ expected atol = 1.0e-12
+        end
+    end
+    # IJK retains the net-thickness convention used by deck transmissibilities.
+    ijk_original = reservoir_transmissibility(equivalent; version = :ijk, apply_net_to_gross = false)
+    equivalent[:net_to_gross, Cells()] = fill(m, nc)
+    mask = JutulDarcy.reservoir_vertical_faces(equivalent)
+    @test reservoir_transmissibility(equivalent; version = :ijk) ≈ ijk_original .* ifelse.(mask, m, 1.0)
+end
+
+@testset "Net-to-gross full tensors preserve symmetry, types and AD" begin
+    mesh = CartesianMesh((2, 2, 2))
+    nc = number_of_cells(mesh)
+    for T in (Float32, Float64)
+        packed = T[4.0, 0.5, 0.4, 3.0, 0.2, 2.0]
+        domain = reservoir_domain(mesh; permeability = repeat(packed, 1, nc))
+        domain[:permeability, Cells()] = repeat(packed, 1, nc)
+        domain[:net_to_gross, Cells()] = fill(T(0.2), nc)
+        result = JutulDarcy.net_to_gross_permeability(domain)
+        @test eltype(result) == T
+        S = Diagonal(T[sqrt(0.2), sqrt(0.2), 1.0])
+        expected = S*Jutul.expand_perm(packed, Val(3))*S
+        actual = Matrix(Jutul.expand_perm(result[:, 1], Val(3)))
+        @test actual ≈ expected
+        @test issymmetric(actual) && isposdef(actual)
+    end
+    domain = reservoir_domain(mesh; permeability = repeat([4.0, 0.5, 0.4, 3.0, 0.2, 2.0], 1, nc))
+    function conductivity_sum(m)
+        domain[:net_to_gross, Cells()] = fill(m, nc)
+        return sum(JutulDarcy.net_to_gross_permeability(domain)[:, 1])
+    end
+    @test ForwardDiff.derivative(conductivity_sum, 0.2) ≈ 7.5 + 0.3/sqrt(0.2)
+    scalar = reservoir_domain(mesh; permeability = 4.0)
+    scalar[:net_to_gross, Cells()] = fill(0.2, nc)
+    @test JutulDarcy.net_to_gross_permeability(scalar) ≈ repeat([0.8, 0.8, 4.0], 1, nc)
 end

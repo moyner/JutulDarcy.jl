@@ -295,7 +295,7 @@ function discretized_domain_tpfv_flow(domain::Jutul.DataDomain;
             if kgrad == :tpfa
                 kgrad = nothing
             else
-                K = domain[:permeability]
+                K = net_to_gross_permeability(domain)
                 g = UnstructuredMesh(g)
                 # NFVM reconstructs Cartesian tensors. Fallback conductances and
                 # modifier ratios must use the same permeability convention.
@@ -306,7 +306,6 @@ function discretized_domain_tpfv_flow(domain::Jutul.DataDomain;
                 T_base = reservoir_transmissibility(domain; version = version)
                 T_bulk = reservoir_transmissibility(domain; version = version,
                     apply_modifiers = false, apply_net_to_gross = true)
-                half_multipliers, boundary_multipliers = nfvm_net_to_gross_multipliers(domain)
                 face_multipliers = get(domain, :transmissibility_multiplier, ones(length(T_base)))
                 face_overrides = get(domain, :transmissibility_override, fill(NaN, length(T_base)))
                 multipliers = map(eachindex(T_base)) do face
@@ -319,7 +318,7 @@ function discretized_domain_tpfv_flow(domain::Jutul.DataDomain;
                         end
                         return face_multipliers[face]
                     else
-                        # NTG is already included in the half-face conductivities.
+                        # NTG is already included in the Cartesian cell tensor.
                         return modified/bulk
                     end
                 end
@@ -334,8 +333,6 @@ function discretized_domain_tpfv_flow(domain::Jutul.DataDomain;
                 )
                 kgrad = Jutul.NFVM.ntpfa_decompose_faces(g, K, kgrad;
                     tpfa_trans = T_base, decomposition_multipliers = multipliers,
-                    half_face_multipliers = half_multipliers,
-                    boundary_multipliers = boundary_multipliers,
                     geometry = geometry)
             end
         else
