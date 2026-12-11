@@ -1,9 +1,5 @@
 # # Consistent and high-resolution: WENO, NTPFA and AvgMPFA
 # <tags: Discretizations, Immiscible, Introduction, Meshing>
-# AvgMPFA uses a linear arithmetic blend and does not enforce a discrete
-# maximum principle. Strong permeability contrasts require separate checks
-# for pressure overshoots and undershoots.
-#
 # The following example demonstrates how to set up a reservoir model with
 # different discretizations for flow and transport for a skewed grid. The model
 # setup is taken from 6.1.2 in the MRST book [mrst-book-i](@cite).

@@ -295,17 +295,18 @@ function discretized_domain_tpfv_flow(domain::Jutul.DataDomain;
             if kgrad == :tpfa
                 kgrad = nothing
             else
-                K = net_to_gross_permeability(domain)
+                K = domain[:permeability]
                 g = UnstructuredMesh(g)
-                # NFVM reconstructs Cartesian tensors. Fallback conductances and
+                # NFVM reconstructs Cartesian tensors. Fallback transmissibilities and
                 # modifier ratios must use the same permeability convention.
                 version = ifelse(kgrad == :test_tpfa, missing, :xyz)
-                if kgrad != :test_tpfa && get(domain, :ijk_permeability, false)
-                    @warn "NFVM uses Cartesian permeability tensors; IJK transmissibilities are unsupported. Set use_ijk_trans = false for a consistent Cartesian deck setup."
+                if kgrad != :test_tpfa
+                    K = nfvm_permeability(domain)
                 end
-                T_base = reservoir_transmissibility(domain; version = version)
+                T_base = reservoir_transmissibility(domain; version = version,
+                    permeability = K, apply_net_to_gross = kgrad == :test_tpfa)
                 T_bulk = reservoir_transmissibility(domain; version = version,
-                    apply_modifiers = false, apply_net_to_gross = true)
+                    permeability = K, apply_modifiers = false)
                 face_multipliers = get(domain, :transmissibility_multiplier, ones(length(T_base)))
                 face_overrides = get(domain, :transmissibility_override, fill(NaN, length(T_base)))
                 multipliers = map(eachindex(T_base)) do face
@@ -313,7 +314,7 @@ function discretized_domain_tpfv_flow(domain::Jutul.DataDomain;
                     bulk = T_bulk[face]
                     if iszero(bulk)
                         if isfinite(face_overrides[face]) || !iszero(modified)
-                            # A prescribed conductance cannot rescale a zero baseline.
+                            # A prescribed transmissibility cannot rescale a zero baseline.
                             return missing
                         end
                         return face_multipliers[face]

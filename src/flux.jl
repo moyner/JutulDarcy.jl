@@ -142,7 +142,8 @@ end
 end
 
 @inline function face_average_density(model::Union{CompositionalModel, StandardBlackOilModel}, state, tpfa, phase, ρ = state.PhaseMassDensities)
-    l, r = Jutul.cell_pair(tpfa)
+    l = tpfa.left
+    r = tpfa.right
     @inbounds ρ_l = ρ[phase, l]
     @inbounds ρ_r = ρ[phase, r]
 

@@ -412,8 +412,6 @@ reservoir and that facility.
       similar in performance to `:tpfa`, but does not make use of threads.
     - `:avgmpfa` gives a consistent linear MPFA scheme that is more accurate for
       meshes with anisotropic perm or non-orthogonal cells than `:tpfa`.
-    - `:wavgmpfa` weights the two linear half-face fluxes by their opposite
-      diagonal strengths to reduce amplification across permeability contrasts.
     - `:ntpfa` gives a consistent nonlinear two-point scheme that preserves
       positivity. It does not guarantee a discrete maximum principle.
 - `upwind=nothing`: Type of upwinding to use. Can be `:spu` or `nothing` for
@@ -2636,15 +2634,13 @@ only meaningful for a diagonal tensor. The `:ijk` option will be automatically
 selected automatically if the `:ijk_permeability` flag is set in the domain
 (`d[:ijk_permeability, NoEntity()] = true`).
 
-Set `apply_modifiers = false` to compute geometric transmissibilities before
-net-to-gross, face multipliers, overrides, aquifers and NNC transmissibilities.
-Set `apply_net_to_gross = true` together with `apply_modifiers = false` to retain
-the net-to-gross scaling while excluding the other modifiers. Cartesian flow
-uses the cell tensor `S*K*S`, where `S = diag(sqrt(NTG), sqrt(NTG), 1)` in 3D;
-this scales horizontal conductivity while preserving symmetry and ellipticity.
-The IJK convention applies NTG to the lateral half-face conductances.
+The `permeability` keyword overrides the cell tensor for this evaluation.
+Set `apply_net_to_gross = false` when that tensor already includes NTG, or
+`apply_modifiers = false` to return the unmodified geometric transmissibilities.
 """
-function reservoir_transmissibility(d::DataDomain; version = missing, apply_modifiers = true, apply_net_to_gross = apply_modifiers)
+function reservoir_transmissibility(d::DataDomain; version = missing,
+        permeability = d[:permeability], apply_modifiers = true,
+        apply_net_to_gross = apply_modifiers)
     if ismissing(version)
         if get(d, :ijk_permeability, false)
             version = :ijk
@@ -2718,16 +2714,12 @@ function reservoir_transmissibility(d::DataDomain; version = missing, apply_modi
     else
         face_dir = missing
     end
-    flow_permeability = d[:permeability]
-    if version == :xyz && apply_net_to_gross
-        flow_permeability = net_to_gross_permeability(d)
-    end
     T_hf = compute_half_face_trans(
         d[:cell_centroids],
         d[:face_centroids],
         d[:normals],
         d[:areas],
-        flow_permeability,
+        permeability,
         faces, facepos, facesigns,
         version = version,
         face_dir = face_dir,
@@ -2736,13 +2728,33 @@ function reservoir_transmissibility(d::DataDomain; version = missing, apply_modi
     nf = number_of_faces(d)
     fig_negative_trans!(T_hf, faces)
     fix_bad_trans!(T_hf, faces)
-    if version == :ijk && apply_net_to_gross && haskey(d, :net_to_gross)
-        # Net-to-gross scales lateral flow conductances in the IJK convention.
-        face_is_vertical = reservoir_vertical_faces(d)
-        apply_ntg!(T_hf, d[:net_to_gross], facepos, face_is_vertical)
-    end
     if !apply_modifiers
         return compute_face_trans(T_hf, N)
+    end
+    if apply_net_to_gross && haskey(d, :net_to_gross)
+        # Net to gross applies to vertical trans only
+        otag = get_mesh_entity_tag(g, Faces(), :orientation, throw = false)
+        if !ismissing(otag)
+            # Use tags if provided
+            face_is_vertical = map(1:nf) do face
+                return mesh_entity_has_tag(g, Faces(), :orientation, :vertical, face)
+            end
+        elseif g isa CartesianMesh
+            # Cartesian mesh is simple
+            k_index = map(c -> cell_ijk(g, c), 1:nc)
+            face_is_vertical = map(1:nf) do face
+                l, r = N[:, face]
+                return k_index[l] == k_index[r]
+            end
+        else
+            # Fall back to normals
+            normals = d[:normals]
+            face_is_vertical = map(1:nf) do face
+                nx, ny, nz = normals[:, face]
+                return abs(nz) < max(abs(nx), abs(ny))
+            end
+        end
+        apply_ntg!(T_hf, d[:net_to_gross], facepos, face_is_vertical)
     end
     T = compute_face_trans(T_hf, N)
     if haskey(d, :transmissibility_multiplier, Faces())
@@ -2790,73 +2802,6 @@ function reservoir_transmissibility(d::DataDomain; version = missing, apply_modi
         end
     end
     return T
-end
-
-function reservoir_vertical_faces(d::DataDomain, entity = Faces())
-    g = physical_representation(d)
-    normal_key = ifelse(entity isa BoundaryFaces, :boundary_normals, :normals)
-    normals = d[normal_key]
-    nf = size(normals, 2)
-    if size(normals, 1) < 3
-        return trues(nf)
-    end
-    orientation = get_mesh_entity_tag(g, entity, :orientation, throw = false)
-    if !ismissing(orientation)
-        return [mesh_entity_has_tag(g, entity, :orientation, :vertical, f) for f in 1:nf]
-    elseif g isa CartesianMesh && entity isa Faces
-        return [cell_ijk(g, l)[3] == cell_ijk(g, r)[3] for (l, r) in eachcol(d[:neighbors])]
-    end
-    return [abs(normals[3, f]) < max(abs(normals[1, f]), abs(normals[2, f])) for f in 1:nf]
-end
-
-function net_to_gross_permeability(d::DataDomain)
-    permeability = d[:permeability]
-    if !haskey(d, :net_to_gross)
-        return permeability
-    end
-    ntg = d[:net_to_gross]
-    if size(d[:normals], 1) < 3
-        if permeability isa AbstractVector
-            return permeability .* ntg
-        end
-        return permeability .* permutedims(ntg)
-    end
-    # Apply S*K*S, S = diag(sqrt(NTG), sqrt(NTG), 1), once per cell.
-    # Scaling K independently by face orientation can turn an SPD Cartesian
-    # tensor into a nonsymmetric, non-elliptic operator on tilted cells.
-    if permeability isa AbstractVector
-        nperm, nc = 1, length(permeability)
-    else
-        nperm, nc = size(permeability)
-    end
-    T = promote_type(eltype(permeability), eltype(ntg))
-    if nperm == 6
-        T = promote_type(T, typeof(sqrt(one(eltype(ntg)))))
-    end
-    out = similar(permeability, T, max(nperm, 3), nc)
-    for cell in 1:nc
-        m = ntg[cell]
-        if nperm == 1
-            k = permeability[cell]
-            out[1, cell] = out[2, cell] = m*k
-            out[3, cell] = k
-        elseif nperm == 3
-            out[1, cell] = m*permeability[1, cell]
-            out[2, cell] = m*permeability[2, cell]
-            out[3, cell] = permeability[3, cell]
-        elseif nperm == 6
-            root_m = sqrt(m)
-            out[1, cell] = m*permeability[1, cell]
-            out[2, cell] = m*permeability[2, cell]
-            out[3, cell] = root_m*permeability[3, cell]
-            out[4, cell] = m*permeability[4, cell]
-            out[5, cell] = root_m*permeability[5, cell]
-            out[6, cell] = permeability[6, cell]
-        else
-            throw(ArgumentError("Three-dimensional permeability must have 1, 3 or 6 components, got $nperm"))
-        end
-    end
-    return out
 end
 
 function set_aquifer_transmissibilities!(T, mesh, perm, ntg, aquifers, cell_centroids, bnd_centroids, bnd_neighbors, bnd_areas)

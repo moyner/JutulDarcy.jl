@@ -88,15 +88,12 @@ function solve_test_problem(scheme)
         )
     return states[end][:Pressure]
 end
-# ## Solve the test problem with four different schemes
+# ## Solve the test problem with three different schemes
 # - TPFA (two-point flux approximation, inconsistent, linear)
 # - Average MPFA (consistent, linear)
-# - Weighted average MPFA (`:wavgmpfa`): opposite half-face diagonal strengths
-#   reduce amplification across permeability contrasts. This remains a linear
-#   scheme and does not guarantee a discrete maximum principle.
 # - NTPFA (nonlinear two-point flux approximation, consistent, nonlinear)
 results = Dict()
-for m in [:tpfa, :avgmpfa, :wavgmpfa, :ntpfa]
+for m in [:tpfa, :avgmpfa, :ntpfa]
     println("Solving $m")
     results[m] = solve_test_problem(m);
 end

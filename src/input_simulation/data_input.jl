@@ -33,10 +33,6 @@ given as `parse_arg`. The optional input `include_data=true` will make the
 function return the parsed data in addition the case itself. Additional keyword
 arguments are passed on to [`setup_case_from_parsed_data`](@ref).
 
-Set `use_ijk_trans = false` to interpret permeability in Cartesian coordinates,
-including corner-point grids. NFVM schemes (`:avgmpfa`, `:wavgmpfa`, `:ntpfa` and `:nmpfa`)
-use Cartesian tensors; select this option for a consistent comparison with TPFA.
-
 OPM CO2STORE/CO2STOR decks without dissolution or vaporization keywords default
 to immiscible CO2-brine physics. Set `co2_physics=:kvalue` to override this and
 allow both dissolution and vaporization.
@@ -132,9 +128,6 @@ function setup_case_from_parsed_data(datafile;
         repair_zcorn = repair_zcorn,
         process_pinch = process_pinch
     )
-    if !use_ijk_trans
-        domain[:ijk_permeability, NoEntity()] = false
-    end
     if get(rs, "DIFFUSE", false) && is_compositional
         set_deck_diffusivities!(domain, props, sys, is_wg)
     end

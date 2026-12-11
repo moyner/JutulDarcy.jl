@@ -1,5 +1,4 @@
 using Test, Jutul, GeoEnergyIO, JutulDarcy
-using LinearAlgebra
 import JutulDarcy.CornerPointGeometry as CPGD
 
 @testset "Corner-point reservoir geometry" begin
@@ -47,51 +46,6 @@ import JutulDarcy.CornerPointGeometry as CPGD
     @test !haskey(coarse, :half_face_centroids)
     @test coarse[:volumes] ≈ [200000,200000]
     @test only(JutulDarcy.reservoir_transmissibility(coarse)) > 0.0
-end
-
-@testset "Deck permeability conventions" begin
-    data = parse_data_file(GeoEnergyIO.test_input_file_path("SPE1", "SPE1.DATA"); silent = true)
-    grid = data["GRID"]
-    nx, ny, nz = grid["cartDims"]
-    coord = Float64[]
-    for j in 0:ny, i in 0:nx
-        x, y = 10.0i, 10.0j
-        xr = cosd(35)*x - sind(35)*y
-        yr = sind(35)*x + cosd(35)*y
-        append!(coord, (xr, yr, 0.0, xr, yr, 3000.0))
-    end
-    grid["COORD"] = coord
-    grid["ZCORN"] = vec([1000.0 + 10(k-1+dk) + 2(i-1+di)
-        for di in 0:1, i in 1:nx, dj in 0:1, j in 1:ny, dk in 0:1, k in 1:nz])
-    grid["PERMY"] = 0.3 .* grid["PERMX"]
-    grid["PERMZ"] = 0.03 .* grid["PERMX"]
-    domains = Dict()
-    for use_ijk in (true, false)
-        case = setup_case_from_data_file(deepcopy(data);
-            skip_wells = true, use_ijk_trans = use_ijk)
-        domain = reservoir_domain(reservoir_model(case.model))
-        domains[use_ijk] = domain
-        @test get(domain, :ijk_permeability, false) == use_ijk
-        xyz = JutulDarcy.reservoir_transmissibility(domain; version = :xyz)
-        ijk = JutulDarcy.reservoir_transmissibility(domain; version = :ijk)
-        @test maximum(abs, xyz - ijk) > 0.1*maximum(ijk)
-        expected = ifelse(use_ijk, ijk, xyz)
-        @test case.parameters[:Reservoir][:Transmissibilities] ≈ expected
-        fallback = JutulDarcy.discretized_domain_tpfv_flow(domain; kgrad = :test_tpfa)
-        @test [disc.T_right for disc in fallback.discretizations.mass_flow.kgrad] ≈ expected
-    end
-    pressure = 1.0e7 .+ 100.0 .* collect(1:number_of_cells(domains[true]))
-    for scheme in (:avgmpfa, :ntpfa)
-        @test_logs (:warn, r"NFVM uses Cartesian") begin
-            logical = JutulDarcy.discretized_domain_tpfv_flow(domains[true]; kgrad = scheme)
-            cartesian = JutulDarcy.discretized_domain_tpfv_flow(domains[false]; kgrad = scheme)
-            q_logical = [Jutul.NFVM.evaluate_flux(pressure, disc, 1)
-                for disc in logical.discretizations.mass_flow.kgrad]
-            q_cartesian = [Jutul.NFVM.evaluate_flux(pressure, disc, 1)
-                for disc in cartesian.discretizations.mass_flow.kgrad]
-            @test q_logical ≈ q_cartesian
-        end
-    end
 end
 
 @testset "Horizontal faces at skew fault crossings" begin

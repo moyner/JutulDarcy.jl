@@ -22,7 +22,7 @@ function darcy_permeability_potential_differences(
     function phase_flux(phase)
         # Use the same phase-density average as TPFA, including the
         # saturation weighting needed when a phase is absent in one cell.
-        rho_face = face_average_density(model, state, mpfa, phase)
+        rho_face = face_average_density(model, state, TPFA(l, r, 1), phase)
         @inline function face_potential(cell, ph)
             @inbounds p = pressure[cell]
             if !isnothing(pc) && phase != ref_index
@@ -103,4 +103,54 @@ function Jutul.default_values(model, ::AdjustedCellDepths)
         v = zeros(nc)
     end
     return v
+end
+
+function nfvm_permeability(d::DataDomain)
+    permeability = d[:permeability]
+    if !haskey(d, :net_to_gross)
+        return permeability
+    end
+    ntg = d[:net_to_gross]
+    if size(d[:normals], 1) < 3
+        if permeability isa AbstractVector
+            return permeability .* ntg
+        end
+        return permeability .* permutedims(ntg)
+    end
+    # Apply S*K*S, S = diag(sqrt(NTG), sqrt(NTG), 1), once per cell.
+    # Scaling K independently by face orientation can turn an SPD Cartesian
+    # tensor into a nonsymmetric, non-elliptic operator on tilted cells.
+    if permeability isa AbstractVector
+        nperm, nc = 1, length(permeability)
+    else
+        nperm, nc = size(permeability)
+    end
+    T = promote_type(eltype(permeability), eltype(ntg))
+    if nperm == 6
+        T = promote_type(T, typeof(sqrt(one(eltype(ntg)))))
+    end
+    out = similar(permeability, T, max(nperm, 3), nc)
+    for cell in 1:nc
+        m = ntg[cell]
+        if nperm == 1
+            k = permeability[cell]
+            out[1, cell] = out[2, cell] = m*k
+            out[3, cell] = k
+        elseif nperm == 3
+            out[1, cell] = m*permeability[1, cell]
+            out[2, cell] = m*permeability[2, cell]
+            out[3, cell] = permeability[3, cell]
+        elseif nperm == 6
+            root_m = sqrt(m)
+            out[1, cell] = m*permeability[1, cell]
+            out[2, cell] = m*permeability[2, cell]
+            out[3, cell] = root_m*permeability[3, cell]
+            out[4, cell] = m*permeability[4, cell]
+            out[5, cell] = root_m*permeability[5, cell]
+            out[6, cell] = permeability[6, cell]
+        else
+            throw(ArgumentError("Three-dimensional permeability must have 1, 3 or 6 components, got $nperm"))
+        end
+    end
+    return out
 end
