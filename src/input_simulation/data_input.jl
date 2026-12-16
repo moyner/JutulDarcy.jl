@@ -2092,7 +2092,7 @@ function parse_control_steps(runspec, props, schedule, sys; advanced_facility = 
         if !isnothing(spec)
             group_target = spec.target
         end
-        control, well_limits, status = keyword_to_control(sys, streams, wk, key;
+        parsed_control, parsed_limits, parsed_status = keyword_to_control(sys, streams, wk, key;
             group_target = group_target,
             default_bhp = default_bhp,
             history_bhp_limit = history_bhp_limit,
@@ -2102,13 +2102,13 @@ function parse_control_steps(runspec, props, schedule, sys; advanced_facility = 
             tracer_concentrations = tracer_concentrations[name],
             tracers = active_tracers
         )
-        if advanced_facility && key == "WCONPROD" && control isa ProducerControl && isfinite(wk[8])
-            well_limits = merge(well_limits, (resv_rate = -abs(wk[8]),))
-            if control.target isa ReservoirVoidageTarget
-                control = replace_target(control, TotalReservoirRateTarget(control.target.value))
+        if advanced_facility && key == "WCONPROD" && parsed_control isa ProducerControl && isfinite(wk[8])
+            parsed_limits = merge(parsed_limits, (resv_rate = -abs(wk[8]),))
+            if parsed_control.target isa ReservoirVoidageTarget
+                parsed_control = replace_target(parsed_control, TotalReservoirRateTarget(parsed_control.target.value))
             end
         end
-        return control, well_limits, status
+        return parsed_control, parsed_limits, parsed_status
     end
     for (ctrl_ix, step) in enumerate(steps)
         group_specs = group_plan.steps[ctrl_ix]

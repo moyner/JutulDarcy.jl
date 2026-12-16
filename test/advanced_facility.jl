@@ -142,3 +142,29 @@ TSTEP
     bhp = well_output(case.model, states, :P1, case.forces)
     @test bhp[1] < bhp[2] < 200e5
 end
+
+@testset "Reservoir-rate production and scheduled connection skin" begin
+    data = deck_group_test_data("""
+WCONPROD
+P1 OPEN RESV 4* 86.4 100 /
+/
+TSTEP
+0.1 /
+CSKIN
+P1 4* 5 /
+/
+TSTEP
+0.1 /
+""")
+    case = setup_case_from_data_file(data; advanced_facility = true)
+    target = case.forces[1][:Facility].control[:P1].target
+    @test target isa JutulDarcy.TotalReservoirRateTarget
+    @test target.value ≈ -1e-3
+    multiplier(force) = isnothing(force.mask) ? 1.0 : only(force.mask.values)
+    @test 0.0 < multiplier(case.forces[2][:P1]) < multiplier(case.forces[1][:P1])
+    states = simulate_facility(case; info_level = -1)
+    i = findfirst(==(:P1), case.model[:Facility].domain.well_symbols)
+    @test [s[:Facility][:WellReservoirVolumeRate][i] for s in states] ≈ fill(-1e-3, 2) rtol = 1e-3
+    p = well_output(case.model, states, :P1, case.forces)
+    @test p[2] < p[1]
+end

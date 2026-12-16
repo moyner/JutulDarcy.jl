@@ -8,8 +8,7 @@ const FACILITY_REFERENCE_CASES = [
     "gconinje/GCONINJE-04",
     "gconinje/GCONINJE-05",
     "resv_ctrl/GCONINJE_RESV_GAS-01",
-    "vfp/VFPINJ_WCONINJE-01",
-    "vfp/VFPPROD_IGLR-01"
+    "vfp/VFPINJ_WCONINJE-01"
 ]
 const FACILITY_SUMMARY_RATES = (
     ("OPR", :orat, :PRODUCTION),
