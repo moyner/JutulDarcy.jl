@@ -13,6 +13,8 @@ struct WellVFP{T}
     thp_limit::Float64
 end
 
+const VFP_MIN_FLOWING_MASS_RATE = 1e-8
+
 function vfp_interval(axis, x; bounded = false)
     if length(axis) == 1
         return ((1, one(x)),)
@@ -89,6 +91,19 @@ function vfp_bhp(vfp::WellVFP, thp, qw, qo, qg, density; kwarg...)
     end
     return vfp.loss_scale*pressure + (1 - vfp.loss_scale)*thp +
         vfp.pressure_offset + vfp_datum_correction(vfp, density)
+end
+
+function vfp_shut_pressure(previous, bhp_limit, capacity, direction)
+    iszero(previous.flow) && return previous.bhp
+    # Use the last operating point and the BHP-potential point to estimate
+    # the shut pressure of a well that was flowing before a VFP change.
+    # A nearly coincident or reversed secant provides no usable estimate.
+    dp = previous.bhp - bhp_limit
+    dq = capacity - previous.flow
+    if dq > 0.01*capacity && direction*dp < 0
+        return previous.bhp + previous.flow*dp/dq
+    end
+    return nothing
 end
 
 function vfp_flow_fraction(vfp::WellVFP, thp, qw, qo, qg, density, shut_bhp, limit_bhp, direction)
@@ -175,8 +190,11 @@ function Jutul.update_equation_in_entity!(out, i, state, state0, eq::TubingHeadP
     bhp = state.BottomHolePressure[i]
     thp = state.TubingHeadPressure[i]
     ctrl = operating_control(cfg, well)
-    if isnothing(vfp) || ctrl isa DisabledControl || cfg.solving_potentials
+    if isnothing(vfp) || cfg.solving_potentials
         reference = bhp
+    elseif ctrl isa DisabledControl || abs(value(state.TotalSurfaceMassRate[i])) < VFP_MIN_FLOWING_MASS_RATE
+        # A flowing VFP curve cannot give a shut-in tubing pressure.
+        reference = zero(bhp)
     else
         cond = FacilityVariablesForWell(model, state, well)
         previous = value(state0.TubingHeadPressure[i])

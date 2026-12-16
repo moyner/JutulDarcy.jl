@@ -34,6 +34,11 @@ using Jutul, JutulDarcy, Test
     lift = JD.WellVFP(folded, 0.0, 1000.0, 0.0, 1.0, 2scale)
     fraction = JD.vfp_flow_fraction(lift, 2scale, 0.0, -2.0, 0.0, 1000.0, 5scale, 3scale, -1)
     @test fraction ≈ 0.7
+    @test JD.vfp_shut_pressure((bhp = 200scale, flow = 1.0), 100scale, 3.0, -1) ≈ 250scale
+    @test JD.vfp_shut_pressure((bhp = 320scale, flow = 1.0), 420scale, 3.0, 1) ≈ 270scale
+    @test JD.vfp_shut_pressure((bhp = 250scale, flow = 0.0), 100scale, 3.0, -1) == 250scale
+    @test isnothing(JD.vfp_shut_pressure((bhp = 200scale, flow = 3.0), 100scale, 3.0, -1))
+    @test isnothing(JD.vfp_shut_pressure((bhp = 100scale, flow = 1.0), 200scale, 3.0, -1))
 
     # The control residual remains regular even when the table has no THP slope.
     flat = merge(table, (values = scale.*[1.0 1.0 1.0; 2.0 2.0 2.0],))
@@ -58,13 +63,14 @@ end
     @test excess(0.0, guide, 0.0) == 0.0
     @test excess(0.002, guide, 0.0) > 0.0
     @test excess(0.002, guide, 1.0) < 0.0
+    @test excess(1/86400, 100guide, 0.0) ≈ 1.0
     for m in (0.01, 0.2, 0.8, 0.99)
         capacity = guide*m/(1 - m)
         @test excess(capacity, guide, m) ≈ 0 atol = 1e-14
         @test excess(0.5capacity, guide, m) < 0.0
         @test excess(2capacity, guide, m) > 0.0
     end
-    @test JutulDarcy.ForwardDiff.derivative(m -> excess(0.002, guide, m), 1.0) ≈ -5/3
+    @test JutulDarcy.ForwardDiff.derivative(m -> excess(0.002, guide, m), 1.0) ≈ -0.002/guide
 end
 
 @testset "Group allocation with coincident constraints" begin

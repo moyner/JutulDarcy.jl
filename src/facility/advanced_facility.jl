@@ -361,7 +361,10 @@ end
 function group_allowance_excess(rate, guide, multiplier)
     # In the interior this bounds the rate by guide*m/(1-m). Use the
     # equivalent inequality that is regular at both ends of the interval.
-    return ((1 - multiplier)*rate - multiplier*guide)/max(guide, 1/si_unit(:day))
+    # Scale by the allowance numerator so a zero allocation has an absolute
+    # rate tolerance even for a well with a large BHP potential.
+    allocation = multiplier*guide
+    return ((1 - multiplier)*rate - allocation)/max(value(allocation), 1/si_unit(:day))
 end
 
 function advanced_well_control_equation(ctrl, cond, well, model, state)

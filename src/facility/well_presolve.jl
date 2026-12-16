@@ -116,7 +116,7 @@ end
 
 function update_well_potentials!(wsol, storage, model, dt, forces, config, executor)
     selected = Tuple{Symbol, Int, Symbol}[]
-    vfp_starts = Dict{Tuple{Symbol, Int}, Float64}()
+    vfp_starts = Dict{Tuple{Symbol, Int}, NamedTuple{(:bhp, :flow), Tuple{Float64, Float64}}}()
     vfp_guesses = NamedTuple[]
     saved = Dict{Symbol, Any}()
     for key in wsol.facilities
@@ -133,8 +133,15 @@ function update_well_potentials!(wsol, storage, model, dt, forces, config, execu
             basis = potential_basis(facility, state, i, well)
             schedule = cfg.schedule
             vfp = isnothing(schedule) ? nothing : schedule.vfp[i]
-            if !isnothing(vfp) && isfinite(vfp.thp_limit) && abs(value(state.TotalSurfaceMassRate[i])) < 1e-8
-                vfp_starts[(key, i)] = value(state.BottomHolePressure[i])
+            if !isnothing(vfp) && isfinite(vfp.thp_limit) && !is_zero_rate_control(ctrl)
+                cond = FacilityVariablesForWell(facility, state, well; drop_ad = true)
+                direction = ctrl isa ProducerControl ? -1 : 1
+                if abs(cond.total_mass_rate) < VFP_MIN_FLOWING_MASS_RATE
+                    vfp_starts[(key, i)] = (bhp = cond.bottom_hole_pressure, flow = 0.0)
+                elseif value(vfp_pressure_excess(vfp, vfp.thp_limit, cond, state, facility, direction)) > 1e-3
+                    flow = vfp_flow(vfp.table, cond.surface_aqueous_rate, cond.surface_liquid_rate, cond.surface_vapor_rate)
+                    vfp_starts[(key, i)] = (bhp = cond.bottom_hole_pressure, flow)
+                end
             end
             if !isnothing(basis)
                 push!(selected, (key, i, basis))
@@ -204,16 +211,19 @@ function update_well_potentials!(wsol, storage, model, dt, forces, config, execu
                     cond = FacilityVariablesForWell(facility, state, well; drop_ad = true)
                     vfp = schedule.vfp[i]
                     qv = value(state.WellReservoirVolumeRate[i])
-                    density = clamp(abs(cond.total_mass_rate)/max(abs(qv), 1e-12), 1.0, 2500.0)
-                    start = vfp_starts[(key, i)]
+                    density = vfp_mixture_density(cond, qv, facility.system.multiphase)
+                    previous = vfp_starts[(key, i)]
+                    capacity = vfp_flow(vfp.table, cond.surface_aqueous_rate, cond.surface_liquid_rate, cond.surface_vapor_rate)
+                    shut_bhp = vfp_shut_pressure(previous, cond.bottom_hole_pressure, capacity, direction)
+                    isnothing(shut_bhp) && continue
                     fraction = vfp_flow_fraction(vfp, vfp.thp_limit,
                         cond.surface_aqueous_rate, cond.surface_liquid_rate, cond.surface_vapor_rate,
-                        density, start, cond.bottom_hole_pressure, direction)
-                    if fraction > 0
-                        bhp = start + fraction*(cond.bottom_hole_pressure - start)
+                        density, shut_bhp, cond.bottom_hole_pressure, direction)
+                    if fraction > 0 || previous.flow > 0
+                        bhp = shut_bhp + fraction*(cond.bottom_hole_pressure - shut_bhp)
                         phase = fraction.*value.(state.SurfacePhaseRates[:, i])
                         component = fraction.*value.(state.SurfaceComponentRates[:, i])
-                        push!(vfp_guesses, (; key, i, well, bhp, start, phase, component,
+                        push!(vfp_guesses, (; key, i, well, bhp, start = previous.bhp, phase, component,
                             mass = fraction*cond.total_mass_rate, volume = fraction*qv, thp = vfp.thp_limit))
                     end
                 end

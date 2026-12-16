@@ -46,7 +46,8 @@ function deck_production_limits(record)
         end
     end
     basis = isnothing(chosen) ? :rate : quantities[chosen]
-    return (; limits, basis, responds = record[8] != "NO", guide = 0.0)
+    guide = record[10] in ("OIL", "WAT", "GAS", "LIQ") && isfinite(record[9]) ? record[9] : 0.0
+    return (; limits, basis, responds = record[8] != "NO", guide)
 end
 
 function deck_injection_limits(record, group_position)
