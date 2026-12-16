@@ -268,11 +268,11 @@ function select_primary_variables!(S, system::FacilitySystem, model::FacilityMod
 end
 
 function Jutul.select_parameters!(S, system::FacilitySystem, model::FacilityModel)
-    if !isempty(model.domain.group_symbols)
+    if model.domain.advanced || !isempty(model.domain.group_symbols)
         S[:WellPotential] = WellPotential()
-        if model.domain.advanced
-            S[:VoidageReplacementRate] = VoidageReplacementRate()
-        end
+    end
+    if model.domain.advanced && !isempty(model.domain.group_symbols)
+        S[:VoidageReplacementRate] = VoidageReplacementRate()
     end
 end
 

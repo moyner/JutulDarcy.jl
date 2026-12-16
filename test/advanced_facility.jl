@@ -34,6 +34,50 @@ using Jutul, JutulDarcy, Test
     lift = JD.WellVFP(folded, 0.0, 1000.0, 0.0, 1.0, 2scale)
     fraction = JD.vfp_flow_fraction(lift, 2scale, 0.0, -2.0, 0.0, 1000.0, 5scale, 3scale, -1)
     @test fraction ≈ 0.7
+
+    # The control residual remains regular even when the table has no THP slope.
+    flat = merge(table, (values = scale.*[1.0 1.0 1.0; 2.0 2.0 2.0],))
+    flat_vfp = JD.WellVFP(flat, 0.0, 1000.0, 0.0, 1.0, 2scale)
+    state = (WellReservoirVolumeRate = [0.001],)
+    model = (system = (multiphase = ImmiscibleSystem((AqueousPhase(), LiquidPhase())),),)
+    function excess(p, q, direction)
+        cond = (; idx = 1, bottom_hole_pressure = p, total_mass_rate = 1.0,
+            surface_aqueous_rate = q, surface_liquid_rate = 0.0, surface_vapor_rate = 0.0)
+        return JD.vfp_pressure_excess(flat_vfp, 2scale, cond, state, model, direction)
+    end
+    @test excess(1.5scale, 1.0, -1) ≈ 0
+    @test excess(scale, 1.0, -1) > 0
+    @test excess(2scale, 1.0, 1) > 0
+    @test JD.ForwardDiff.derivative(p -> excess(p, 1.0, -1), 1.5scale) ≈ -1/scale
+    @test JD.ForwardDiff.derivative(q -> excess(1.5scale, q, -1), 1.0) ≈ 0.5
+end
+
+@testset "Group allowance at closed and unrestricted allocation" begin
+    excess = JutulDarcy.group_allowance_excess
+    guide = 0.003
+    @test excess(0.0, guide, 0.0) == 0.0
+    @test excess(0.002, guide, 0.0) > 0.0
+    @test excess(0.002, guide, 1.0) < 0.0
+    for m in (0.01, 0.2, 0.8, 0.99)
+        capacity = guide*m/(1 - m)
+        @test excess(capacity, guide, m) ≈ 0 atol = 1e-14
+        @test excess(0.5capacity, guide, m) < 0.0
+        @test excess(2capacity, guide, m) > 0.0
+    end
+    @test JutulDarcy.ForwardDiff.derivative(m -> excess(0.002, guide, m), 1.0) ≈ -5/3
+end
+
+@testset "Group allocation with coincident constraints" begin
+    residual = JutulDarcy.group_allocation_residual
+    # A rate already held at its limit leaves a nonzero multiplier derivative.
+    for scale in (1e-4, 0.1, 1.0)
+        f(m) = residual(0.0, m - 1, m, scale)
+        @test f(0.4) > 0
+        @test JutulDarcy.ForwardDiff.derivative(f, 0.4) > 0
+        @test residual(-1e-8/0.6, -0.6, 0.4, scale) ≈ 0 atol = 1e-15
+        @test residual(0.0, 0.0, 0.0, scale) == 0
+        @test residual(0.1, -1.0, 0.0, scale) == 0
+    end
 end
 
 @testset "Advanced facility with a fixed reservoir" begin
@@ -108,6 +152,90 @@ TSTEP
         @test rates[2, p1] + rates[2, p2] ≈ -1e-3 rtol = 0.01
         @test rates[2, p2]/rates[2, p1] ≈ 2 rtol = 0.035
     end
+end
+
+@testset "Explicit injection subgroup guide rates" begin
+    for guide in (1e-6, 1.0, 1e6)
+        data = deck_group_test_data("""
+WELSPECS
+I2 OTHER 1 4 1015 WATER /
+/
+GCONINJE
+FIELD WATER RATE 86.4 /
+INJ WATER FLD 4* YES $guide RATE /
+OTHER WATER FLD 4* YES $(3*guide) RATE /
+/
+WCONINJE
+I1 WATER OPEN GRUP 2* 250 /
+I2 WATER OPEN GRUP 2* 300 /
+/
+TSTEP
+0.1 /
+""")
+        case = setup_case_from_data_file(data; advanced_facility = true)
+        result = only(simulate_facility(case; info_level = -1))
+        groups = case.model[:Facility].domain.group_symbols
+        water_rate(group) = result[:Facility][:GroupSurfacePhaseRates][1, findfirst(==(group), groups)]
+        @test water_rate(:FIELD_WATER) ≈ 86.4/86400 rtol = 0.001
+        @test water_rate(:OTHER_WATER)/water_rate(:INJ_WATER) ≈ 3 rtol = 0.001
+    end
+end
+
+@testset "Implicit reservoir-volume make-up injection" begin
+    data = deck_group_test_data("""
+GCONINJE
+FIELD WATER RATE 86.4 /
+FIELD OIL RESV 1* 120 /
+/
+WCONINJE
+I1 WATER OPEN GRUP 2* 300 /
+I2 OIL OPEN GRUP 2* 300 /
+/
+TSTEP
+0.1 /
+GCONINJE
+FIELD WATER RATE 172.8 /
+/
+TSTEP
+0.1 /
+GCONINJE
+FIELD WATER RATE 86.4 /
+/
+TSTEP
+0.1 /
+""")
+    case = setup_case_from_data_file(data; advanced_facility = true)
+    states = simulate_facility(case; info_level = -1)
+    groups = case.model[:Facility].domain.group_symbols
+    water = findfirst(==(:FIELD_WATER), groups)
+    oil = findfirst(==(:FIELD_OIL), groups)
+    rates = [s[:Facility][:GroupReservoirRates] for s in states]
+    for i in (1, 3)
+        @test sum(rates[i][1, [water, oil]]) ≈ 120/86400 rtol = 0.001
+        @test rates[i][1, oil] ≈ 33.6/86400 rtol = 0.01
+    end
+    @test rates[2][1, water] ≈ 172.8/86400 rtol = 0.001
+    @test rates[2][1, oil] ≈ 0.0 atol = 1e-3/86400
+end
+
+@testset "Potentials for individually controlled wells" begin
+    data = deck_group_test_data("""
+WCONPROD
+P1 OPEN BHP 5* 150 /
+P2 OPEN ORAT 86.4 4* 150 /
+/
+TSTEP
+0.1 /
+""")
+    case = setup_case_from_data_file(data; advanced_facility = true)
+    state = only(simulate_facility(case; info_level = -1))[:Facility]
+    names = case.model[:Facility].domain.well_symbols
+    p1 = findfirst(==(:P1), names)
+    p2 = findfirst(==(:P2), names)
+    @test state[:WellPotential][p1] ≈ -state[:TotalSurfaceMassRate][p1] rtol = 0.001
+    @test state[:WellPotential][p2] ≈ -state[:SurfacePhaseRates][2, p1] rtol = 0.001
+    @test state[:WellPotential][p2] > -state[:SurfacePhaseRates][2, p2] > 0
+    @test all(iszero, state[:WellPotential][findall(w -> w in (:I1, :I2), names)])
 end
 
 @testset "THP control and schedule pressure-loss updates" begin

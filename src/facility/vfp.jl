@@ -60,6 +60,25 @@ function vfp_datum_correction(vfp::WellVFP, density)
     return (vfp.depth - vfp.table.datum_depth)*Jutul.gravity_constant*density
 end
 
+function vfp_mixture_density(cond, volume_rate, system)
+    qv = abs(volume_rate)
+    if value(qv) > 1e-12
+        # Bound the initial hydrostatic correction while the mass and
+        # volume rate equations are being resolved.
+        return clamp(abs(cond.total_mass_rate)/qv, 1.0, 2500.0)
+    end
+    return maximum(reference_densities(system))
+end
+
+function vfp_pressure_excess(vfp, thp_limit, cond, state, model, direction)
+    density = vfp_mixture_density(cond, state.WellReservoirVolumeRate[cond.idx], model.system.multiphase)
+    # Apply the tubing-head constraint on the BHP/flow curve at the
+    # prescribed THP. Its Jacobian does not require inverting the table.
+    bound = vfp_bhp(vfp, thp_limit, cond.surface_aqueous_rate, cond.surface_liquid_rate,
+        cond.surface_vapor_rate, density)
+    return direction*(cond.bottom_hole_pressure - bound)/si_unit(:bar)
+end
+
 function vfp_bhp(vfp::WellVFP, thp, qw, qo, qg, density; kwarg...)
     at_thp = vfp_curve(vfp, qw, qo, qg; kwarg...)
     axis = vfp.table.thp
@@ -164,15 +183,7 @@ function Jutul.update_equation_in_entity!(out, i, state, state0, eq::TubingHeadP
         if previous <= 0
             previous = isfinite(vfp.thp_limit) ? vfp.thp_limit : first(vfp.table.thp)
         end
-        qv = abs(state.WellReservoirVolumeRate[i])
-        qm = abs(cond.total_mass_rate)
-        density = if value(qv) > 1e-12
-            # A bounded initial density also keeps the datum correction
-            # finite while the two rate equations are being resolved.
-            clamp(qm/qv, 1.0, 2500.0)
-        else
-            maximum(reference_densities(model.system.multiphase))
-        end
+        density = vfp_mixture_density(cond, state.WellReservoirVolumeRate[i], model.system.multiphase)
         reference = vfp_thp(vfp, bhp, cond.surface_aqueous_rate, cond.surface_liquid_rate,
             cond.surface_vapor_rate, density, previous)
     end

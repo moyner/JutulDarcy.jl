@@ -26,6 +26,9 @@ function Jutul.select_minimum_output_variables!(vars, domain::WellGroup, model)
     for k in keys(model.primary_variables)
         push!(vars, k)
     end
+    if domain.advanced
+        push!(vars, :WellPotential)
+    end
     push!(vars, :SurfaceWellConditions)
     push!(vars, :WellGroupConfiguration)
     return vars

@@ -18,6 +18,7 @@ struct FacilitySchedule <: AbstractFacilitySchedule
     efficiency::Vector{Float64}
     control_parent::Vector{Int}
     limits::Vector{Vector{FacilityGroupLimit}}
+    group_guide::Vector{Float64}
     well_group::Vector{Int}
     well_basis::Vector{Symbol}
     well_guide::Vector{Float64}
@@ -42,6 +43,7 @@ function facility_schedule_stencils!(domain::WellGroup, schedules)
             parent != 0 && union!(domain.group_stencils[g], (parent,))
             for limit in schedule.limits[g]
                 limit.source != 0 && union!(domain.group_stencils[g], (limit.source,))
+                limit.quantity == :resv && union!(domain.group_stencils[g], limit.other_injection)
             end
         end
         for (i, g) in enumerate(schedule.well_group)
@@ -123,18 +125,81 @@ function facility_guide_rate(formula::FacilityGuideRate, qw, qo, qg)
     return denom > 0 ? rate^a/denom : 0.0
 end
 
+function facility_allocation_guides(state, domain, schedule)
+    cfg = state.WellGroupConfiguration
+    guides = zeros(length(domain.well_symbols))
+    for (well, name) in enumerate(domain.well_symbols)
+        schedule.well_group[well] == 0 && continue
+        control = operating_control(cfg, name)
+        (control isa DisabledControl || is_zero_rate_control(control)) && continue
+        specified = schedule.well_guide[well]
+        guide = specified > 0 ? specified : guide_potential(state, well)
+        guides[well] = guide*schedule.well_guide_scale[well]
+    end
+    explicit_guides = any(>(0), schedule.group_guide) || any(>(0), schedule.well_guide)
+    explicit_guides || return guides
+
+    # A group's specified guide sets its share at the parent. Rescale its
+    # participating wells together to preserve the allocation within it.
+    factors = ones(length(schedule.children))
+    function group_potential(g)
+        physical = sum(w -> guides[w] > 0 ? guide_potential(state, w) : 0.0,
+            schedule.members[g]; init = 0.0)
+        for child in schedule.children[g]
+            if schedule.control_parent[child] == g
+                physical += schedule.efficiency[child]*group_potential(child)
+            end
+        end
+        return physical
+    end
+    function group_guide(g, reference_rate)
+        total = sum(w -> guides[w], schedule.members[g]; init = 0.0)
+        for child in schedule.children[g]
+            if schedule.control_parent[child] == g
+                total += schedule.efficiency[child]*group_guide(child, reference_rate)
+            end
+        end
+        specified = schedule.group_guide[g]*reference_rate
+        if specified > 0 && total > 0
+            factors[g] = specified/total
+            total = specified
+        end
+        return total
+    end
+    for g in eachindex(factors)
+        if schedule.control_parent[g] == 0
+            physical = group_potential(g)
+            total = group_guide(g, physical)
+            if physical > 0 && total > 0
+                # Only the guide ratios matter. Keep the common scale near
+                # the BHP capacity even when the input uses small weights.
+                factors[g] *= physical/total
+            end
+        end
+    end
+    for (well, g) in enumerate(schedule.well_group)
+        while g != 0
+            guides[well] *= factors[g]
+            g = schedule.control_parent[g]
+        end
+    end
+    return guides
+end
+
 function seed_group_multipliers!(state, model)
     cfg = state.WellGroupConfiguration
     schedule = cfg.schedule
     isnothing(schedule) && return nothing
+    well_guides = facility_allocation_guides(state, model.domain, schedule)
+    cfg.well_allocation_guides = well_guides
     isempty(cfg.group_control_scale) || return nothing
     m = state.GroupRateMultiplier
     guides = zeros(length(m))
     for (well, g) in enumerate(schedule.well_group)
-        control = operating_control(cfg, model.domain.well_symbols[well])
-        control isa DisabledControl && continue
+        contribution = well_guides[well]
         while g != 0
-            guides[g] += guide_potential(state, well)
+            guides[g] += contribution
+            contribution *= schedule.efficiency[g]
             g = schedule.control_parent[g]
         end
     end
@@ -146,6 +211,8 @@ function seed_group_multipliers!(state, model)
         for limit in schedule.limits[g]
             if limit.quantity == :vrep
                 target = value(state.VoidageReplacementRate[g])
+            elseif limit.quantity == :resv
+                target = limit.value - value(other_injection_rate(state, limit))
             elseif limit.source != 0
                 target = -limit.value*value(advanced_group_rate(model, state, limit.source, limit.quantity))
             else
@@ -212,7 +279,45 @@ function group_limit_excess(limit, g, state, model, direction)
         target = limit.value
     end
     rate = direction*advanced_group_rate(model, state, g, quantity)
+    if limit.quantity == :resv
+        # Other phases count against the total reservoir-volume cap. The
+        # group multiplier allocates the remaining capacity to the make-up phase.
+        rate += other_injection_rate(state, limit)
+    end
     return (rate - target)/max(abs(target), 1/si_unit(:day))
+end
+
+function other_injection_rate(state, limit)
+    return sum(j -> state.GroupReservoirRates[1, j], limit.other_injection; init = 0.0)
+end
+
+function group_allocation_residual(excess, gap, multiplier, scale)
+    # Smooth the upper-bound complementarity on its feasible side. A small
+    # interior product keeps the allocation determined when other controls
+    # already hold the group's rate at its limit.
+    a = excess*scale
+    interior_product = scale*1e-8
+    b = gap
+    radius = sqrt(a^2 + b^2 + 2*interior_product)
+    sum_ab = a + b
+    upper = if value(sum_ab) < 0
+        2*(interior_product - a*b)/(radius - sum_ab)
+    else
+        radius + sum_ab
+    end
+
+    # The lower bound remains exact. An overcommitted group can close its
+    # participating wells even when some of its rate is uncontrollable.
+    sum_mu = multiplier + upper
+    radius = sqrt(multiplier^2 + upper^2)
+    residual = if value(sum_mu) > 0
+        2*multiplier*upper/(sum_mu + radius)
+    elseif iszero(value(radius))
+        multiplier
+    else
+        sum_mu - radius
+    end
+    return residual/scale
 end
 
 function Jutul.update_equation_in_entity!(out, g, state, state0, eq::GroupAllocationEquation, model, dt, ldisc = nothing)
@@ -232,24 +337,13 @@ function Jutul.update_equation_in_entity!(out, g, state, state0, eq::GroupAlloca
             direction = endswith(String(name), "_PRODUCTION") ? -1 : 1
             excess = mapreduce(limit -> group_limit_excess(limit, g, state, model, direction), facility_max, limits)
             scale = isempty(cfg.group_control_scale) ? 1.0 : cfg.group_control_scale[g]
-            excess *= scale
-            norm_squared = excess^2 + r^2
-            if !iszero(value(norm_squared))
-                r = sqrt(norm_squared) + excess + r
-            end
-            # Complementarity at the lower bound allows an overcommitted
-            # group to set participating wells to zero allocation.
-            norm_squared = multiplier^2 + r^2
-            r = if iszero(value(norm_squared))
-                multiplier/scale
-            else
-                (multiplier + r - sqrt(norm_squared))/scale
-            end
+            r = group_allocation_residual(excess, r, multiplier, scale)
         end
     end
     r += 0*state.GroupSurfacePhaseRates[1, g] + 0*state.GroupReservoirRates[1, g]
     for other in model.domain.group_stencils[g]
-        r += 0*multipliers[other] + 0*state.GroupSurfacePhaseRates[1, other]
+        r += 0*multipliers[other] + 0*state.GroupSurfacePhaseRates[1, other] +
+            0*state.GroupReservoirRates[1, other]
     end
     out[1] = r
     return out
@@ -258,6 +352,16 @@ end
 function Jutul.update_equation_in_entity!(out, i, state, state0, eq::WellReservoirVolumeRateEquation, model, dt, ldisc = nothing)
     out[1] = state.WellReservoirVolumeRate[i]*si_unit(:day)
     return out
+end
+
+function rate_limit_excess(rate, limit)
+    return (rate - limit)/max(abs(value(limit)), 1/si_unit(:day))
+end
+
+function group_allowance_excess(rate, guide, multiplier)
+    # In the interior this bounds the rate by guide*m/(1-m). Use the
+    # equivalent inequality that is regular at both ends of the interval.
+    return ((1 - multiplier)*rate - multiplier*guide)/max(guide, 1/si_unit(:day))
 end
 
 function advanced_well_control_equation(ctrl, cond, well, model, state)
@@ -271,19 +375,21 @@ function advanced_well_control_equation(ctrl, cond, well, model, state)
     end
     direction = ctrl isa ProducerControl ? -1 : 1
     target = ctrl.target
+    vfp = isnothing(schedule) ? nothing : schedule.vfp[i]
     requested = translate_target_to_symbol(target, shortname = true)
     pressure_excess = -Inf
     rate_excess = -Inf
     if target isa BottomHolePressureTarget
         pressure_excess = direction*(cond.bottom_hole_pressure - target.value)/si_unit(:bar)
     elseif target isa Union{TotalReservoirRateTarget, ReservoirVoidageTarget}
-        rate_excess = direction*(advanced_well_rate(model, state, i, :resv) - target.value)*si_unit(:day)
+        rate_excess = rate_limit_excess(direction*advanced_well_rate(model, state, i, :resv), direction*target.value)
     elseif target isa TubingHeadPressureTarget
-        pressure_excess = direction*(state.TubingHeadPressure[i] - target.value)/si_unit(:bar)
+        isnothing(vfp) && throw(ArgumentError("THP control for $well requires a VFP table."))
+        pressure_excess = vfp_pressure_excess(vfp, target.value, cond, state, model, direction)
     else
         v = well_target_value(ctrl, target, cond, well, model, state)
         t = get_control_target_value(ctrl, target, cond, well, model, state)
-        rate_excess = direction*(v - t)/target_scaling(target)
+        rate_excess = rate_limit_excess(direction*v, direction*t)
     end
     limits = current_limits(cfg, well)
     if !isnothing(limits)
@@ -294,25 +400,21 @@ function advanced_well_control_equation(ctrl, cond, well, model, state)
                     direction*(cond.bottom_hole_pressure - limit)/si_unit(:bar))
             elseif key in (:rate, :mrat, :orat, :wrat, :grat, :lrat, :resv_rate)
                 q = advanced_well_rate(model, state, i, key)
-                rate_excess = facility_max(rate_excess, (direction*q - abs(limit))*si_unit(:day))
+                rate_excess = facility_max(rate_excess, rate_limit_excess(direction*q, abs(limit)))
             end
         end
     end
     if !isnothing(schedule)
-        vfp = schedule.vfp[i]
-        if !isnothing(vfp) && isfinite(vfp.thp_limit)
+        if !isnothing(vfp) && isfinite(vfp.thp_limit) && !(target isa TubingHeadPressureTarget)
             pressure_excess = facility_max(pressure_excess,
-                direction*(state.TubingHeadPressure[i] - vfp.thp_limit)/si_unit(:bar))
+                vfp_pressure_excess(vfp, vfp.thp_limit, cond, state, model, direction))
         end
         g = schedule.well_group[i]
         if g != 0
             m = state.GroupRateMultiplier[g]
-            if value(m) < 1 - 1e-10
-                q = advanced_well_rate(model, state, i, schedule.well_basis[i])
-                guide = max(value(state.WellPotential[i]), 1e-12)
-                allowed = guide*m/(1 - m)
-                rate_excess = facility_max(rate_excess, (direction*q - allowed)*si_unit(:day))
-            end
+            q = advanced_well_rate(model, state, i, schedule.well_basis[i])
+            guide = isempty(cfg.well_allocation_guides) ? guide_potential(state, i) : cfg.well_allocation_guides[i]
+            rate_excess = facility_max(rate_excess, group_allowance_excess(direction*q, guide, m))
         end
     end
     # A pressure bound that would reverse the well direction permits zero
@@ -326,7 +428,7 @@ function update_voidage_replacement!(state, schedule::FacilitySchedule)
         for limit in limits
             if limit.quantity == :vrep
                 production = value(state.GroupReservoirRates[1, limit.source])
-                other_injection = sum(j -> value(state.GroupReservoirRates[1, j]), limit.other_injection; init = 0.0)
+                other_injection = value(other_injection_rate(state, limit))
                 target = max(-limit.value*production - other_injection, 0.0)
                 r = state.VoidageReplacementRate[g]
                 state.VoidageReplacementRate[g] = Jutul.replace_value(r, target)

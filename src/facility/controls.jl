@@ -33,6 +33,7 @@ function Jutul.update_before_step_multimodel_backend!(
         schedule = forces.facility_schedule
         if cfg.schedule !== schedule
             cfg.group_control_scale = Float64[]
+            cfg.well_allocation_guides = Float64[]
         end
         cfg.schedule = schedule
     end

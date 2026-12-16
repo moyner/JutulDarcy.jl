@@ -90,14 +90,18 @@ end
 function potential_basis(facility, state, i, well)
     cfg = state.WellGroupConfiguration
     schedule = cfg.schedule
-    if !isnothing(schedule)
-        return schedule.well_group[i] == 0 ? nothing : schedule.well_basis[i]
+    target = cfg.requested_controls[well].target
+    if !isnothing(schedule) && schedule.well_group[i] != 0
+        return schedule.well_basis[i]
+    elseif facility.domain.advanced
+        target = target isa GroupRateTarget ? individual_rate_target(target) : target
+        basis = translate_target_to_symbol(target; shortname = true)
+        return basis in (:rate, :resv_rate, :wrat, :orat, :grat, :lrat) ? basis : :mrat
     end
     group = get(facility.domain.well_to_group, well, nothing)
     if isnothing(group) || !facility.domain.use_potentials[group]
         return nothing
     end
-    target = cfg.requested_controls[well].target
     if target isa GroupRateTarget
         return translate_target_to_symbol(individual_rate_target(target), shortname = true)
     end
@@ -122,13 +126,15 @@ function update_well_potentials!(wsol, storage, model, dt, forces, config, execu
         for (i, well) in enumerate(facility.domain.well_symbols)
             cfg = state.WellGroupConfiguration
             ctrl = cfg.requested_controls[well]
-            ctrl isa DisabledControl && continue
+            if ctrl isa DisabledControl
+                state.WellPotential[i] = Jutul.replace_value(state.WellPotential[i], 0.0)
+                continue
+            end
             basis = potential_basis(facility, state, i, well)
             schedule = cfg.schedule
             vfp = isnothing(schedule) ? nothing : schedule.vfp[i]
             if !isnothing(vfp) && isfinite(vfp.thp_limit) && abs(value(state.TotalSurfaceMassRate[i])) < 1e-8
                 vfp_starts[(key, i)] = value(state.BottomHolePressure[i])
-                basis = isnothing(basis) ? :rate : basis
             end
             if !isnothing(basis)
                 push!(selected, (key, i, basis))
@@ -185,16 +191,13 @@ function update_well_potentials!(wsol, storage, model, dt, forces, config, execu
                 cfg = state.WellGroupConfiguration
                 schedule = cfg.schedule
                 well = facility.domain.well_symbols[i]
-                potential = abs(value(advanced_well_rate(facility, state, i, basis)))
-                if !isnothing(schedule)
-                    if schedule.well_guide[i] > 0
-                        potential = schedule.well_guide[i]
-                    elseif !isnothing(schedule.guide_formula) && cfg.requested_controls[well] isa ProducerControl
-                        cond = FacilityVariablesForWell(facility, state, well; drop_ad = true)
-                        potential = facility_guide_rate(schedule.guide_formula, abs(cond.surface_aqueous_rate),
-                            abs(cond.surface_liquid_rate), abs(cond.surface_vapor_rate))
-                    end
-                    potential *= schedule.well_guide_scale[i]
+                producer = cfg.requested_controls[well] isa ProducerControl
+                direction = producer ? -1 : 1
+                potential = max(direction*value(advanced_well_rate(facility, state, i, basis)), 0.0)
+                if producer && !isnothing(schedule) && schedule.well_group[i] != 0 && !isnothing(schedule.guide_formula)
+                    cond = FacilityVariablesForWell(facility, state, well; drop_ad = true)
+                    potential = facility_guide_rate(schedule.guide_formula, max(-cond.surface_aqueous_rate, 0.0),
+                        max(-cond.surface_liquid_rate, 0.0), max(-cond.surface_vapor_rate, 0.0))
                 end
                 state.WellPotential[i] = Jutul.replace_value(state.WellPotential[i], potential)
                 if haskey(vfp_starts, (key, i))
@@ -203,7 +206,6 @@ function update_well_potentials!(wsol, storage, model, dt, forces, config, execu
                     qv = value(state.WellReservoirVolumeRate[i])
                     density = clamp(abs(cond.total_mass_rate)/max(abs(qv), 1e-12), 1.0, 2500.0)
                     start = vfp_starts[(key, i)]
-                    direction = cfg.requested_controls[well] isa InjectorControl ? 1 : -1
                     fraction = vfp_flow_fraction(vfp, vfp.thp_limit,
                         cond.surface_aqueous_rate, cond.surface_liquid_rate, cond.surface_vapor_rate,
                         density, start, cond.bottom_hole_pressure, direction)

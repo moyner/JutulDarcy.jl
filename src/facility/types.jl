@@ -122,6 +122,13 @@ const WellGroupModel = SimulationModel{WellGroup, <:Any, <:Any, <:Any}
 struct Wells <: JutulEntity end
 struct FacilityGroups <: JutulEntity end
 
+"""
+Rate potential evaluated at the well's BHP limit with the reservoir held fixed.
+The potential uses the allocation rate basis for a group-controlled well and
+the requested rate basis for an individually rate-controlled well. Individually
+pressure-controlled wells use mass rate. A configured producer guide-rate
+formula evaluates the BHP-limited phase rates for its allocation potential.
+"""
 struct WellPotential <: ScalarVariable end
 Jutul.associated_entity(::WellPotential) = Wells()
 Jutul.default_value(model, ::WellPotential) = 1.0
@@ -1056,10 +1063,11 @@ mutable struct WellGroupConfiguration{T, O, L}
     schedule::Union{Nothing, AbstractFacilitySchedule}
     solving_potentials::Bool
     group_control_scale::Vector{Float64}
+    well_allocation_guides::Vector{Float64}
     function WellGroupConfiguration(; operating, limits, requested = operating, step = 0,
-            schedule = nothing, group_control_scale = Float64[])
+            schedule = nothing, group_control_scale = Float64[], well_allocation_guides = Float64[])
         new{typeof(operating), typeof(requested), typeof(limits)}(
-            operating, requested, limits, step, schedule, false, group_control_scale)
+            operating, requested, limits, step, schedule, false, group_control_scale, well_allocation_guides)
     end
 end
 
@@ -1092,7 +1100,8 @@ function Base.copy(c::WellGroupConfiguration)
         limits = copy(c.limits),
         step = c.step_index,
         schedule = c.schedule,
-        group_control_scale = copy(c.group_control_scale)
+        group_control_scale = copy(c.group_control_scale),
+        well_allocation_guides = copy(c.well_allocation_guides)
     )
 end
 
@@ -1114,6 +1123,7 @@ function Jutul.update_values!(old::WellGroupConfiguration, new::WellGroupConfigu
     old.schedule = new.schedule
     old.solving_potentials = new.solving_potentials
     old.group_control_scale = copy(new.group_control_scale)
+    old.well_allocation_guides = copy(new.well_allocation_guides)
     return old
 end
 

@@ -46,7 +46,7 @@ function deck_production_limits(record)
         end
     end
     basis = isnothing(chosen) ? :rate : quantities[chosen]
-    return (; limits, basis, responds = record[8] != "NO")
+    return (; limits, basis, responds = record[8] != "NO", guide = 0.0)
 end
 
 function deck_injection_limits(record, group_position)
@@ -70,7 +70,7 @@ function deck_injection_limits(record, group_position)
             name = isempty(name) ? group : name
             source = group_position[deck_group_symbol(name, DECK_PRODUCTION)]
         end
-        if quantity == :vrep
+        if quantity in (:resv, :vrep)
             other = [group_position[deck_group_symbol(group, ph)]
                 for ph in DECK_FACILITY_STREAMS if ph != stream && ph != DECK_PRODUCTION]
             push!(limits, FacilityGroupLimit(quantity, v, source, other))
@@ -79,7 +79,8 @@ function deck_injection_limits(record, group_position)
         end
     end
     basis = mode in ("RESV", "VREP") ? :resv : surface
-    return (; limits, basis, responds = record[8] != "NO")
+    guide = record[10] in ("RATE", "RESV") ? record[9] : 0.0
+    return (; limits, basis, responds = record[8] != "NO" || mode == "FLD", guide)
 end
 
 function deck_well_vfp_record(key, rec)
@@ -181,6 +182,7 @@ function parse_facility_schedules(model, data)
             adjustments[Symbol(rec[1])] = (rec[2], rec[3])
         end
         group_limits = [FacilityGroupLimit[] for _ in 1:ng]
+        group_guide = zeros(ng)
         basis = fill(:rate, ng)
         control_parent = zeros(Int, ng)
         children = [Int[] for _ in 1:ng]
@@ -193,6 +195,7 @@ function parse_facility_schedules(model, data)
             if !isnothing(entry)
                 group_limits[g] = entry.limits
                 basis[g] = entry.basis
+                group_guide[g] = entry.guide
             end
             if name != :FIELD
                 parent = positions[deck_group_symbol(get(tree, name, :FIELD), stream)]
@@ -254,7 +257,7 @@ function parse_facility_schedules(model, data)
                 vfp[w] = WellVFP(table, lift, depth[w], dp, scale, limit)
             end
         end
-        push!(out, FacilitySchedule(members, children, efficiency, control_parent, group_limits,
+        push!(out, FacilitySchedule(members, children, efficiency, control_parent, group_limits, group_guide,
             well_group, well_basis, well_guide, well_guide_scale, vfp, guide_formula))
     end
     facility_schedule_stencils!(domain, out)
