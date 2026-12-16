@@ -29,6 +29,13 @@ function Jutul.update_before_step_multimodel_backend!(
     # Set control to whatever is on the forces
     storage = storage_g[key]
     cfg = storage.state.WellGroupConfiguration
+    if model.domain.advanced
+        schedule = forces.facility_schedule
+        if cfg.schedule !== schedule
+            cfg.group_control_scale = Float64[]
+        end
+        cfg.schedule = schedule
+    end
     q_t = storage.state.TotalSurfaceMassRate
     op_ctrls = cfg.operating_controls
     req_ctrls = cfg.requested_controls
@@ -52,6 +59,9 @@ function Jutul.update_before_step_multimodel_backend!(
         well_was_shut = op_ctrls[key] == disabled || is_zero_rate_control(op_ctrls[key])
         retry_control = well_was_shut && !new_is_disabled && !is_zero_rate_control(newctrl)
         changed = (is_new_step && newctrl != oldctrl) || retry_control
+        if model.domain.advanced
+            changed |= is_new_step
+        end
         if is_new_step && op_ctrls[key].target isa GroupRateTarget
             group_target = op_ctrls[key].target
             group_symbol = translate_target_to_symbol(group_target, shortname = true)
@@ -347,7 +357,7 @@ function check_well_limit(name::Symbol, limit_value, cond, control, well, model,
         end
         target = well_target_information(name).type(limit_value)
         group_control = replace_target(control, target)
-        allocated = get_control_target_value(group_control, target, cond, well, model, state)
+        allocated = get_control_target_value(group_control, target, cond, well, model, state; drop_ad = true)
         rate_target = individual_rate_target(target)
         rate_name = translate_target_to_symbol(rate_target)
         if !ismissing(check_well_limit(rate_name, value(allocated), cond, control))
@@ -563,7 +573,7 @@ function get_control_target_value(ctrl, target::ReinjectionTarget, cond, well, m
     return max(qtot, MIN_ACTIVE_WELL_RATE)
 end
 
-function get_control_target_value(ctrl, target::GroupRateTarget, cond, well, model, state)
+function get_control_target_value(ctrl, target::GroupRateTarget, cond, well, model, state; drop_ad = false)
     is_injector = ctrl isa InjectorControl
     val = target.value
     d = model.domain
@@ -573,14 +583,22 @@ function get_control_target_value(ctrl, target::GroupRateTarget, cond, well, mod
     # Target is fraction of group rate after other entries are subtracted.
     cfg = state.WellGroupConfiguration
     ctrls = cfg.operating_controls
-    limits = cfg.limits
+    group_position = findfirst(==(group), d.group_symbols)
+    # Control switching runs before the local AD views are formed. Use the
+    # current well rates there, including when the group balance is still open.
+    has_group_rates = !drop_ad && haskey(state, :GroupSurfacePhaseRates)
+    if has_group_rates
+        quantity = translate_target_to_symbol(rate_target, shortname = true)
+        val -= facility_phase_rate(model, state.GroupSurfacePhaseRates, group_position, quantity)
+        val += well_target_value(ctrl, rate_target, cond, well, model, state)
+    end
     group_potential = 0.0
     for w in d.group_to_wells[group]
         if w == well
             continue
         end
         other_control = ctrls[w]
-        other_cond = FacilityVariablesForWell(model, state, w)
+        other_cond = FacilityVariablesForWell(model, state, w; drop_ad)
         if other_control isa DisabledControl
             continue
         end
@@ -592,18 +610,12 @@ function get_control_target_value(ctrl, target::GroupRateTarget, cond, well, mod
             translate_target_to_symbol(other_control.target) == translate_target_to_symbol(target)
         other_rate = well_target_value(other_control, rate_target, other_cond, w, model, state)
         if other_is_group
-            # Potential gets added
-            if use_potentials
-                bhp_limit = get(something(limits[w], (;)), :bhp, missing)
-                well_potential = well_potential_factor(other_rate, other_cond, other_control, bhp_limit)
-            else
-                well_potential = 1.0
+            group_potential += use_potentials ? guide_potential(state, other_cond.idx) : 1.0
+            if has_group_rates
+                val += other_rate
             end
-            group_potential += well_potential
-        else
-            # Current rate gets subtracted from the target, and then reallocated
-            # by potential value.
-            val -= well_target_value(other_control, rate_target, other_cond, w, model, state)
+        elseif !has_group_rates
+            val -= other_rate
         end
     end
     # An overproducing/injecting individual member can consume the whole
@@ -614,17 +626,15 @@ function get_control_target_value(ctrl, target::GroupRateTarget, cond, well, mod
     else
         val = min(val, 0.0)
     end
-    if use_potentials
-        self_rate = well_target_value(ctrl, rate_target, cond, well, model, state)
-        bhp_limit = get(something(limits[well], (;)), :bhp, missing)
-        self_potential = well_potential_factor(self_rate, cond, ctrl, bhp_limit)
-    else
-        self_potential = 1.0
-    end
+    self_potential = use_potentials ? guide_potential(state, cond.idx) : 1.0
     # Each potential is strictly positive, including at zero rate or a BHP
     # bound. A denominator floor would lose part of the group target there.
     fraction = self_potential / (self_potential + group_potential)
     return fraction * val
+end
+
+function guide_potential(state, i)
+    return haskey(state, :WellPotential) ? max(value(state.WellPotential[i]), 1e-12) : 1.0
 end
 
 """
@@ -653,6 +663,10 @@ function well_target_value(ctrl, target::BottomHolePressureTarget, cond, well, m
     return cond.bottom_hole_pressure
 end
 
+function well_target_value(ctrl, ::TubingHeadPressureTarget, cond, well, model, state)
+    return state.TubingHeadPressure[cond.idx]
+end
+
 function well_target_value(ctrl, target::SurfaceOilRateTarget, cond, well, model, state)
     return cond.surface_liquid_rate
 end
@@ -671,31 +685,6 @@ end
 
 function well_target_value(ctrl, target::TotalMassRateTarget, cond, well, model, state)
     return cond.total_mass_rate
-end
-
-function well_potential_factor(rate, cond, ctrl, limit = missing)
-    is_injector = ctrl isa InjectorControl
-    p_max = 1e8 # 100 MPa
-    p_min = si_unit(:atm)
-    current_bhp = cond.bottom_hole_pressure
-    epsval = 1e-3
-    if is_injector
-        if ismissing(limit) || !isfinite(limit)
-            limit = p_max
-        end
-        factor = max(limit - current_bhp, epsval)/max(limit - p_min, epsval)
-    else
-        if ismissing(limit) || !isfinite(limit)
-            limit = p_min
-        end
-        factor = max(current_bhp - limit, epsval)/max(p_max - limit, epsval)
-    end
-    rate = max(abs(rate), 1e-16)
-    # Weight the current rate by the remaining BHP headroom. This is a pressure
-    # allocation heuristic, not an unrestricted well potential. Use a common
-    # pressure scale to keep the weights away from roundoff.
-    p_scale = p_max
-    return p_scale * rate * factor
 end
 
 function well_target_value(ctrl, target::GroupRateTarget, cond, well, model, state)

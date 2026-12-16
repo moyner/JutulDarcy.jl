@@ -51,6 +51,7 @@ end
                 :BottomHolePressure => [1e7, 2e7, 2e7, 1e7, 1e7],
                 :TotalSurfaceMassRate => vec(sum(densities.*rates; dims = 1)),
                 :SurfacePhaseRates => rates,
+                :WellPotential => [1.0, 2.0, 1.0, 1.0, 1.0],
                 :WellGroupConfiguration => cfg
             ))
             remaining = target.value - sum(rates[ph, 4] for ph in phases)
@@ -64,7 +65,7 @@ end
             @test sum(allocations) ≈ remaining
             @test all(sgn.*allocations .> 0.0)
             if potentials
-                # B and C have equal BHP, while C has twice B's phase rates.
+                # The BHP-limited presolve supplied twice the potential for C.
                 @test allocations ≈ remaining.*[1/3, 2/3]
             else
                 @test allocations ≈ remaining.*[1/2, 1/2]
@@ -120,7 +121,7 @@ end
     @test allocated() == 0.0
 end
 
-@testset "Potential allocation at pressure bounds" begin
+@testset "Zero potentials and changing BHP" begin
     sys = ImmiscibleSystem((LiquidPhase(),))
     wells = [:W1, :W2]
     for inject in (false, true)
@@ -138,19 +139,17 @@ end
         model = SimulationModel(domain, JutulDarcy.FacilitySystem(sys))
         state = JutulStorage(Dict(:BottomHolePressure => fill(pressure, 2),
             :SurfacePhaseRates => zeros(1, 2), :TotalSurfaceMassRate => zeros(2),
+            :WellPotential => zeros(2),
             :WellGroupConfiguration => cfg))
-        # Zero initial flow must still allocate the entire group request, even
-        # at the default pressure bound where the weights are very small.
+        # A group whose wells all have zero potential still has a defined
+        # allocation. The stored weights do not vary with the Newton iterate.
         for w in wells
             cond = JutulDarcy.FacilityVariablesForWell(model, state, w)
             allocated = JutulDarcy.get_control_target_value(ctrl, target, cond, w, model, state)
             @test allocated ≈ target.value/2
-            @test JutulDarcy.well_potential_factor(0.01, cond, ctrl) ≈
-                JutulDarcy.well_potential_factor(0.01, cond, ctrl, Inf)
-            at_bound = JutulDarcy.well_potential_factor(0.01, cond, ctrl)
             state.BottomHolePressure[cond.idx] = pressure + ifelse(inject, -1e5, 1e5)
             interior = JutulDarcy.FacilityVariablesForWell(model, state, w)
-            @test 0 < at_bound < 1e-6*JutulDarcy.well_potential_factor(0.01, interior, ctrl)
+            @test JutulDarcy.get_control_target_value(ctrl, target, interior, w, model, state) ≈ allocated
             state.BottomHolePressure[cond.idx] = pressure
         end
     end
@@ -284,8 +283,8 @@ end
                 @test sum(facility[:SurfacePhaseRates][:, 1]) > cap
                 @test -sum(facility[:SurfacePhaseRates][:, 2]) > cap
             else
-                # Potential weights change with the solution, so a well can end
-                # up below its cap while the other member takes the remainder.
+                # A well is allowed to fall below its cap when its share of
+                # the group request is smaller.
                 @test sum(facility[:SurfacePhaseRates][:, 1]) <= cap + 1e-3*rate
                 @test -sum(facility[:SurfacePhaseRates][:, 2]) <= cap + 1e-3*rate
             end

@@ -798,7 +798,11 @@ function SurfaceWellConditions(sys::JutulSystem, n = 1; kwarg...)
     return SurfaceWellConditions(s, cond, targets; kwarg...)
 end
 
-struct PrepareStepWellSolver end
+struct PrepareStepWellSolver
+    presolve_operating_controls::Bool
+end
+
+PrepareStepWellSolver() = PrepareStepWellSolver(true)
 
 
 struct PhasePotentials <: PhaseVariables

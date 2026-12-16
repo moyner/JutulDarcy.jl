@@ -299,7 +299,6 @@ TSTEP
                 ("PROD ORAT 86.4 3* RATE", "PROD ORAT 86.4 3* WELL", "exceed procedures"),
                 ("PROD ORAT 86.4 3* RATE", "PROD NONE 86.4 3* RATE", "constraints with NONE control"),
                 ("INJ WATER RATE 86.4", "INJ WATER NONE 86.4", "constraints with NONE control"),
-                ("PROD ORAT 86.4 3* RATE", "PROD ORAT 86.4 8.64 2* RATE", "defaulted and explicit NONE"),
                 ("PROD ORAT 86.4 3* RATE", "'P*' ORAT 86.4", "wildcard group names"),
                 ("PROD ORAT 86.4 3* RATE", "PROD FLD 86.4", "subordinate group constraints"),
                 ("CHILD PROD /", "CHILD PROD /\nPROD CHILD /", "Cycle in GRUPTREE"))
@@ -313,6 +312,12 @@ TSTEP
             end
             @test_throws message setup_case_from_data_file(modified)
         end
+        inherited = replace(schedule, "PROD ORAT 86.4 3* RATE" => "PROD ORAT 86.4 8.64 2* RATE")
+        explicit_none = replace(inherited, "8.64 2* RATE /" => "8.64 2* RATE 3* NONE /")
+        with_cap = setup_case_from_data_file(deck_group_test_data(inherited))
+        without_cap = setup_case_from_data_file(deck_group_test_data(explicit_none))
+        @test with_cap.forces[1][:Facility].limits[:P1].group_wrat ≈ -8.64/86400
+        @test !haskey(without_cap.forces[1][:Facility].limits[:P1], :group_wrat)
         no_group = deck_group_test_data(replace(schedule,
             "PROD ORAT 86.4 3* RATE" => "PROD NONE", "INJ WATER RATE 86.4" => "INJ WATER NONE",
             "PROD ORAT 43.2 3* RATE" => "PROD NONE", "INJ WATER RATE 43.2" => "INJ WATER NONE"))

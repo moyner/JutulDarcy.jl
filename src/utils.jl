@@ -558,6 +558,8 @@ function setup_reservoir_model(reservoir::DataDomain, system::JutulSystem;
         wells_as_cells = false,
         discretization_arg = NamedTuple(),
         groups = missing,
+        advanced_facility::Bool = false,
+        facility_group_symbols = nothing,
         well_groups::Dict{Symbol, Vector{Symbol}} = Dict{Symbol, Vector{Symbol}}(),
         group_use_potentials::Dict{Symbol, Bool} = Dict{Symbol, Bool}()
     )
@@ -664,7 +666,7 @@ function setup_reservoir_model(reservoir::DataDomain, system::JutulSystem;
     if isnothing(facility_system)
         facility_system = FacilitySystem(system)
     end
-    if split_wells && length(keys(well_groups)) > 0
+    if split_wells && (advanced_facility || !isempty(well_groups))
         error("Split wells is enabled but well groups are defined. This combination is not supported.")
     end
     encountered_wells = Dict{Symbol, Bool}()
@@ -741,7 +743,9 @@ function setup_reservoir_model(reservoir::DataDomain, system::JutulSystem;
                 wnames,
                 can_shut_wells = can_shut_wells,
                 groups = well_groups,
-                use_potentials = group_use_potentials
+                use_potentials = group_use_potentials,
+                group_symbols = isnothing(facility_group_symbols) ? sort!(collect(keys(well_groups))) : facility_group_symbols,
+                advanced = advanced_facility
             )
             F = SimulationModel(wg, facility_system, context = context, data_domain = DataDomain(wg))
             if thermal
@@ -1190,7 +1194,8 @@ these settings. Later TUNING changes in the schedule are ignored.
   tested approach and `:nldd` can speed up difficult models. The `:nldd` option
   enables a host of additional options (look at the simulator config for more
   details).
-- `presolve_wells=false`: Solve wells before each linearization. Can improve
+- `presolve_wells=nothing`: Warm-start the outer Newton solve with a
+  fixed-reservoir well solve. The advanced facility enables this by default. Can improve
   convergence for models with multisegment wells.
 
 ## Linear solver options
@@ -1372,8 +1377,8 @@ function setup_reservoir_simulator(case::JutulCase;
         failure_cuts_timestep = true,
         max_timestep_cuts = 25,
         timesteps = :auto,
-        relaxation = false,
-        presolve_wells = false,
+        relaxation = nothing,
+        presolve_wells = nothing,
         set_linear_solver = missing,
         transport_scheme = :ppu,
         extra_timing_setup = false,
@@ -1393,6 +1398,9 @@ function setup_reservoir_simulator(case::JutulCase;
         reduce_memory = true,
         kwarg...
     )
+    has_advanced_facility = case.model isa MultiModel && any(values(case.model.models)) do m
+        m.domain isa WellGroup && m.domain.advanced
+    end
     if ismissing(precond)
         rmodel = reservoir_model(case)
         is_csr = rmodel.context isa ParallelCSRContext
@@ -1405,7 +1413,7 @@ function setup_reservoir_simulator(case::JutulCase;
         else
             has_groups = false
         end
-        if is_multimodel && is_newton && is_csr && is_single_node && has_groups && !is_tracer
+        if is_multimodel && is_newton && is_csr && is_single_node && has_groups && !is_tracer && !has_advanced_facility
             precond = :cprw
         else
             precond = :cpr
@@ -1436,8 +1444,14 @@ function setup_reservoir_simulator(case::JutulCase;
         linear_index_type = Int32
         linear_solver = :fgmres
     end
-    if presolve_wells
-        sim_kwarg[:prepare_step_handler] = PrepareStepWellSolver()
+    needs_potentials = case.model isa MultiModel && any(values(case.model.models)) do m
+        m.domain isa WellGroup && (m.domain.advanced || any(values(m.domain.use_potentials)))
+    end
+    if isnothing(presolve_wells)
+        presolve_wells = has_advanced_facility
+    end
+    if presolve_wells || needs_potentials
+        sim_kwarg[:prepare_step_handler] = PrepareStepWellSolver(presolve_wells)
     end
     if ka_mode
         if wells_on_device != mixed_cross_terms_on_host
@@ -1579,6 +1593,9 @@ function setup_reservoir_simulator(case::JutulCase;
         # Nothing
     else
         extra_kwarg[:linear_solver] = linear_solver
+    end
+    if isnothing(relaxation)
+        relaxation = has_advanced_facility
     end
     if relaxation isa Bool
         if relaxation
@@ -1941,6 +1958,14 @@ function setup_reservoir_cross_terms!(model::MultiModel)
 
                     ct = FacilityFromWellSurfaceComponentRatesCT(names, facility_cells, well_cells)
                     add_cross_term!(model, ct, target = k, source = resolved_target_well, equation = :surface_component_rates_equation)
+                    if m.domain.advanced
+                        reservoir_cells = map(names) do name
+                            perfs = WellMerging.well_perforations(resolved_target_domain, name)
+                            return resolved_target_domain.perforations.reservoir[first(perfs)]
+                        end
+                        ct = FacilityFromReservoirVolumeRateCT(facility_cells, reservoir_cells)
+                        add_cross_term!(model, ct, target = k, source = :Reservoir, equation = :well_reservoir_volume_rate)
+                    end
                 end
                 if has_thermal
                     ct = WellFromFacilityThermalCT(names, facility_cells, well_cells)
@@ -2032,12 +2057,14 @@ function reservoir_multimodel(models::AbstractDict;
     block_backend = is_block(res_model)
     n = length(models)
     if ismissing(groups)
-        if block_backend && n > 1
+        grouped_facility = haskey(models, :Facility) &&
+            (models[:Facility].domain.advanced || !isempty(models[:Facility].domain.group_symbols))
+        if (block_backend || grouped_facility) && n > 1
             if  !(split_wells == true) || assemble_wells_together
                 groups = repeat([2], n)
                 for (i, k) in enumerate(keys(models))
                     m = models[k]
-                    if is_block(m)
+                    if k == :Reservoir || is_block(m)
                         groups[i] = 1
                     end
                 end
@@ -2108,6 +2135,7 @@ Set up driving forces for a reservoir model with wells
 function setup_reservoir_forces(model::MultiModel;
         control = nothing,
         limits = nothing,
+        facility_schedule = nothing,
         set_default_limits = true,
         bc = nothing,
         sources = nothing,
@@ -2134,6 +2162,7 @@ function setup_reservoir_forces(model::MultiModel;
         surface_forces = setup_forces(facility,
             control = control,
             limits = limits,
+            facility_schedule = facility_schedule,
             set_default_limits = set_default_limits
         )
         # Set up forces for the whole model.
@@ -2186,6 +2215,9 @@ function full_well_outputs(model, states, forces; targets = missing)
         for t in targets
             outw[translate_target_to_symbol(t(1.0))] = well_output(model, states, w, forces, t)
         end
+        if haskey(model.models, :Facility) && model[:Facility].domain.advanced
+            outw[:thp] = well_output(model, states, w, forces, TubingHeadPressureTarget)
+        end
         outw[:mass_rate] = well_output(model, states, w, forces, :TotalSurfaceMassRate)
         outw[:control] = well_output(model, states, w, forces, :control)
         outw[:factor] = well_output(model, states, w, forces, :factor)
@@ -2229,7 +2261,7 @@ function well_output(model::MultiModel, states, well_symbol, forces, target = Bo
 
     to_target(t::DataType) = t(1.0)
     to_target(t::Type) = t(1.0)
-    to_target(t::Symbol) = t
+    to_target(t::Symbol) = t == :thp ? TubingHeadPressureTarget(1.0) : t
     to_target(t::Int) = t
 
     target_limit = to_target(target)

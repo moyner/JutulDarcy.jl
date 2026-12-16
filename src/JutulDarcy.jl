@@ -44,6 +44,7 @@ module JutulDarcy
     export setup_reservoir_model
     export setup_reservoir_simulator
     export simulate_reservoir
+    export simulate_facility
     export setup_reservoir_state
     export setup_reservoir_forces
     export full_well_outputs
@@ -59,6 +60,7 @@ module JutulDarcy
     export Wells
     export TotalMassVelocityMassFractionsFlow
     export BottomHolePressureTarget, TotalRateTarget, TotalMassRateTarget
+    export TubingHeadPressureTarget
     export SinglePhaseRateTarget, DisabledTarget
     export SurfaceLiquidRateTarget, SurfaceOilRateTarget
     export SurfaceWaterRateTarget, SurfaceGasRateTarget

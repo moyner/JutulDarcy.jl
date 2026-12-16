@@ -64,6 +64,7 @@ end
 @testitem "Well group controls" tags = [:ci_well_controls, :wells, :controls, :groups, :input] begin
     include("well_groups.jl")
     include("deck_group_controls.jl")
+    include("advanced_facility.jl")
 end
 
 @testitem "Well limits" tags = [:ci_well_controls, :wells, :controls] begin

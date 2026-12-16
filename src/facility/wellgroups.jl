@@ -6,6 +6,8 @@ function Jutul.count_entities(wg::WellGroup, ::Wells)
     return length(wg.well_symbols)
 end
 
+Jutul.count_entities(wg::WellGroup, ::FacilityGroups) = length(wg.group_symbols)
+
 function get_well_position(d, symbol)
     return findfirst(isequal(symbol), d.well_symbols)
 end
@@ -41,6 +43,9 @@ function Jutul.update_primary_variable!(state, massrate::TotalSurfaceMassRate, s
         end
         # Compare primal rates: AD partials must not affect the shut decision.
         v_val = value(v)
+        if model.domain.advanced || wcfg.solving_potentials
+            return Jutul.update_value(v, dx, abs_max, rel_max, 0.0, nothing)
+        end
         limit_rate = MIN_INITIAL_WELL_RATE
         if v_val <= limit_rate && v_val + value(dx) < limit_rate && model.domain.can_shut_injectors
             @debug "$s Approaching zero rate, setting zero-rate injector target for current step"
@@ -57,6 +62,9 @@ function Jutul.update_primary_variable!(state, massrate::TotalSurfaceMassRate, s
         end
         # A significant negative rate is the valid producer control
         v_val = value(v)
+        if model.domain.advanced || wcfg.solving_potentials
+            return Jutul.update_value(v, dx, abs_max, rel_max, nothing, 0.0)
+        end
         limit_rate = -MIN_INITIAL_WELL_RATE
         if v_val >= limit_rate && v_val + value(dx) > limit_rate && model.domain.can_shut_producers
             @debug "$s Approaching zero rate, setting zero-rate producer target for current step"
@@ -115,11 +123,13 @@ end
 
 rate_weighted(t) = true
 rate_weighted(::BottomHolePressureTarget) = false
+rate_weighted(::TubingHeadPressureTarget) = false
 rate_weighted(::DisabledTarget) = false
 
 
 target_scaling(::Any) = 1.0
 target_scaling(::BottomHolePressureTarget) = 1e5
+target_scaling(::TubingHeadPressureTarget) = 1e5
 target_scaling(::SurfaceVolumeTarget) = 1.0/(3600*24.0) # weight by day
 target_scaling(t::GroupRateTarget) = target_scaling(individual_rate_target(t))
 target_scaling(::TotalMassRateTarget) = 1.0/(3600*24.0) # weight by day
@@ -131,6 +141,7 @@ function Jutul.prepare_equation_in_entity!(i, eq::ControlEquationWell, eq_s, sta
     well = model.domain.well_symbols[i]
     cond = FacilityVariablesForWell(model, state, well, drop_ad = true)
     cfg = state.WellGroupConfiguration
+    (model.domain.advanced || cfg.solving_potentials) && return nothing
     ctrl = operating_control(cfg, well)
     limits = current_limits(cfg, well)
     apply_well_limits!(cfg, model, state, limits, ctrl, well, cond)
@@ -143,12 +154,30 @@ function Jutul.update_equation_in_entity!(v, i, state, state0, eq::ControlEquati
     cond = FacilityVariablesForWell(model, state, well)
     cfg = state.WellGroupConfiguration
     ctrl = operating_control(cfg, well)
-    eq_val = well_control_equation(ctrl, cond, well, model, state)
+    if cfg.solving_potentials && !(ctrl isa DisabledControl)
+        direction = ctrl isa ProducerControl ? -1 : 1
+        # The BHP-limited capacity is zero if the pressure limit cannot
+        # sustain flow in the well's operating direction.
+        pressure = direction*(cond.bottom_hole_pressure - ctrl.target.value)/si_unit(:bar)
+        eq_val = facility_min(pressure, direction*cond.total_mass_rate)
+    elseif wcontroller.advanced
+        eq_val = advanced_well_control_equation(ctrl, cond, well, model, state)
+    else
+        eq_val = well_control_equation(ctrl, cond, well, model, state)
+    end
     eq_val += 0*state.BottomHolePressure[i] + 0*state.SurfacePhaseRates[1, i]
     group = get(wcontroller.well_to_group, well, missing)
     if !ismissing(group)
+        g = findfirst(==(group), wcontroller.group_symbols)
+        eq_val += 0*state.GroupSurfacePhaseRates[1, g]
         for w_idx in wcontroller.group_to_well_numbers[group]
             eq_val += 0*state.BottomHolePressure[w_idx] + 0*state.SurfacePhaseRates[1, w_idx]
+        end
+    end
+    if wcontroller.advanced
+        eq_val += 0*state.TubingHeadPressure[i] + 0*state.WellReservoirVolumeRate[i]
+        for g in facility_well_group_stencil(model, i)
+            eq_val += 0*state.GroupRateMultiplier[g]
         end
     end
     v[1] = eq_val
@@ -224,6 +253,27 @@ function select_primary_variables!(S, system::FacilitySystem, model::FacilityMod
     S[:SurfacePhaseRates] = SurfacePhaseRates(ph)
     S[:SurfaceComponentRates] = SurfaceComponentRates(component_names(system.multiphase))
     S[:TotalSurfaceMassRate] = TotalSurfaceMassRate()
+    if model.domain.advanced
+        S[:WellReservoirVolumeRate] = WellReservoirVolumeRate()
+        S[:TubingHeadPressure] = TubingHeadPressure()
+    end
+    if !isempty(model.domain.group_symbols)
+        S[:GroupSurfaceComponentRates] = GroupSurfaceRates{:component}()
+        S[:GroupSurfacePhaseRates] = GroupSurfaceRates{:phase}()
+        if model.domain.advanced
+            S[:GroupReservoirRates] = GroupSurfaceRates{:reservoir}()
+            S[:GroupRateMultiplier] = GroupRateMultiplier()
+        end
+    end
+end
+
+function Jutul.select_parameters!(S, system::FacilitySystem, model::FacilityModel)
+    if !isempty(model.domain.group_symbols)
+        S[:WellPotential] = WellPotential()
+        if model.domain.advanced
+            S[:VoidageReplacementRate] = VoidageReplacementRate()
+        end
+    end
 end
 
 function select_secondary_variables!(S, system::FacilitySystem, model::FacilityModel)
@@ -236,9 +286,22 @@ function select_equations!(eqs, system::FacilitySystem, model::FacilityModel)
     eqs[:surface_phase_rates_equation] = SurfacePhaseRatesEquation()
     eqs[:surface_component_rates_equation] = SurfaceComponentRatesEquation()
     eqs[:control_equation] = ControlEquationWell()
+    if model.domain.advanced
+        eqs[:well_reservoir_volume_rate] = WellReservoirVolumeRateEquation()
+        eqs[:tubing_head_pressure] = TubingHeadPressureEquation()
+    end
+    if !isempty(model.domain.group_symbols)
+        eqs[:group_component_balance] = GroupRateBalance{:component}()
+        eqs[:group_phase_balance] = GroupRateBalance{:phase}()
+        if model.domain.advanced
+            eqs[:group_reservoir_balance] = GroupRateBalance{:reservoir}()
+            eqs[:group_allocation] = GroupAllocationEquation()
+        end
+    end
 end
 
-function setup_forces(model::SimulationModel{D}; control = nothing, limits = nothing, set_default_limits = true, check = false) where {D <: WellGroup}
+function setup_forces(model::SimulationModel{D}; control = nothing, limits = nothing,
+        facility_schedule = nothing, set_default_limits = true, check = false) where {D <: WellGroup}
     T = Dict{Symbol, Any}
     if isnothing(control)
         control = T()
@@ -299,7 +362,8 @@ function setup_forces(model::SimulationModel{D}; control = nothing, limits = not
             end
         end
     end
-    return (control = control::AbstractDict, limits = limits::AbstractDict,)
+    forces = (control = control::AbstractDict, limits = limits::AbstractDict)
+    return model.domain.advanced ? merge(forces, (; facility_schedule)) : forces
 end
 
 function convergence_criterion(model, storage, eq::ControlEquationWell, eq_s, r; dt = 1.0, update_report = missing)

@@ -637,6 +637,62 @@ struct FacilityFromWellSurfaceComponentRatesCT <: Jutul.AdditiveCrossTerm
     well_cells::Vector{Int}
 end
 
+struct FacilityFromReservoirVolumeRateCT <: Jutul.AdditiveCrossTerm
+    facility_cells::Vector{Int}
+    reservoir_cells::Vector{Int}
+end
+
+Jutul.cross_term_entities(ct::FacilityFromReservoirVolumeRateCT, ::WellReservoirVolumeRateEquation, model) = ct.facility_cells
+Jutul.cross_term_entities_source(ct::FacilityFromReservoirVolumeRateCT, ::WellReservoirVolumeRateEquation, model) = ct.reservoir_cells
+
+function update_cross_term_in_entity!(out, i, state_facility, state0_facility,
+        state_res, state0_res, facility, reservoir,
+        ct::FacilityFromReservoirVolumeRateCT, eq::WellReservoirVolumeRateEquation, dt, ldisc = nothing)
+    c = ct.reservoir_cells[i]
+    w = ct.facility_cells[i]
+    rate = facility_reservoir_volume_rate(reservoir.system, state_res, c, state_facility, w)
+    out[1] = -rate*si_unit(:day)
+    return out
+end
+
+function facility_reservoir_volume_rate(system::ImmiscibleSystem, reservoir, c, facility, w)
+    rho = reference_densities(system)
+    return sum(facility.SurfacePhaseRates[ph, w]*rho[ph]/reservoir.PhaseMassDensities[ph, c]
+        for ph in eachindex(rho))
+end
+
+function facility_reservoir_volume_rate(system::StandardBlackOilSystem, reservoir, c, facility, w)
+    phases = phase_indices(system)
+    b = reservoir.ShrinkageFactors
+    if has_other_phase(system)
+        a, l, v = phases
+        water = facility.SurfacePhaseRates[a, w]/b[a, c]
+    else
+        l, v = phases
+        water = zero(facility.SurfacePhaseRates[l, w])
+    end
+    oil, gas = facility.SurfacePhaseRates[l, w], facility.SurfacePhaseRates[v, w]
+    # Undo dissolved gas and vaporized oil at the perforation PVT conditions.
+    rs = has_disgas(system) ? reservoir.Rs[c] : 0.0
+    rv = has_vapoil(system) ? reservoir.Rv[c] : 0.0
+    rs = min(rs, abs(gas)/max(abs(oil), 1e-15))
+    rv = min(rv, abs(oil)/max(abs(gas), 1e-15))
+    denom = max(1 - rs*rv, 1e-10)
+    return water + ((oil - rv*gas)/b[l, c] + (gas - rs*oil)/b[v, c])/denom
+end
+
+function facility_reservoir_volume_rate(system, reservoir, c, facility, w)
+    # For compositional systems use the reservoir mixture density at the
+    # connection, where reservoir phase volumes and densities are defined.
+    if haskey(reservoir, :Saturations)
+        density = sum(reservoir.Saturations[ph, c]*reservoir.PhaseMassDensities[ph, c]
+            for ph in axes(reservoir.PhaseMassDensities, 1))
+    else
+        density = reservoir.PhaseMassDensities[1, c]
+    end
+    return facility.TotalSurfaceMassRate[w]/density
+end
+
 Jutul.cross_term_entities(ct::FacilityFromWellSurfaceComponentRatesCT, eq::SurfaceComponentRatesEquation, model) = ct.facility_cells
 
 function update_cross_term_in_entity!(out, i,

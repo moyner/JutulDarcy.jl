@@ -1,22 +1,6 @@
 function Jutul.prepare_step_storage(p::PrepareStepWellSolver, storage, model::MultiModel)
-    @assert !isnothing(model.groups)
+    Jutul.has_groups(model) || throw(ArgumentError("The fixed-reservoir well solve requires a separate reservoir solver block."))
     submodels = Jutul.submodels_symbols(model)
-    if false
-        for (k, m) in pairs(model.models)
-            if model_or_domain_is_well(m)
-                ctrl_name = Symbol("$(k)_ctrl")
-                ix = findfirst(isequal(ctrl_name), submodels)
-                if isnothing(ix)
-                    ix = findfirst(isequal(:Facility), submodels)
-                end
-                @assert !isnothing(ix) "No wells for well solver?"
-                facility_label = submodels[ix]
-                facility = model.models[facility_label]
-                pos = findfirst(isequal(k), facility.domain.well_symbols)
-            end
-        end
-    end
-
     targets = setdiff(submodels, (:Reservoir, ))
     groups = Int[]
     for (g, m) in zip(model.groups, submodels)
@@ -25,6 +9,8 @@ function Jutul.prepare_step_storage(p::PrepareStepWellSolver, storage, model::Mu
         end
     end
     unique!(groups)
+    reservoir_group = model.groups[findfirst(==(:Reservoir), submodels)]
+    reservoir_group in groups && throw(ArgumentError("The reservoir shares a solver block with the wells."))
     well_solver_storage = JutulStorage()
     primary = JutulStorage()
     for target in targets
@@ -33,6 +19,7 @@ function Jutul.prepare_step_storage(p::PrepareStepWellSolver, storage, model::Mu
     well_solver_storage[:targets] = targets
     well_solver_storage[:well_primary_variables] = primary
     well_solver_storage[:groups_and_linear_solvers] = [(g, LUSolver()) for g in groups]
+    well_solver_storage[:facilities] = [k for k in targets if model[k].domain isa WellGroup]
     return well_solver_storage
 end
 
@@ -41,6 +28,7 @@ function Jutul.simulator_config!(cfg, sim, ::PrepareStepWellSolver, storage)
     add_option!(cfg, :well_outer_iterations_limit, 1, "Number of outer iterations for each solve where wells are to be solved.", types = Union{Int, Float64})
     add_option!(cfg, :well_acceptance_factor, 10.0, "Accept well pre-solve results at this relaxed factor.", types = Float64)
     add_option!(cfg, :well_info_level, -1, "Info level for well solver.", types = Int)
+    add_option!(cfg, :well_potential_iterations, 35, "Maximum iterations for BHP-limited well potentials.", types = Int, values = 1:10000)
 end
 
 function Jutul.prepare_step!(wsol_storage, wsol::PrepareStepWellSolver, storage, model::MultiModel, dt, forces, config;
@@ -48,38 +36,34 @@ function Jutul.prepare_step!(wsol_storage, wsol::PrepareStepWellSolver, storage,
         iteration = 0,
         relaxation = 1.0
     )
-    if iteration <= config[:well_outer_iterations_limit]
+    if iteration == 1
+        update_well_potentials!(wsol_storage, storage, model, dt, forces, config, executor)
+    end
+    update_facility_voidage!(wsol_storage, storage, model)
+    if iteration == 1
+        seed_group_multipliers!(wsol_storage, storage, model)
+    end
+    if wsol.presolve_operating_controls && iteration <= config[:well_outer_iterations_limit]
         converged = false
         num_its = -1
         max_well_iterations = config[:well_iterations]
         targets = wsol_storage.targets
         il = config[:well_info_level]
 
-        primary = wsol_storage.well_primary_variables
-        for target in targets
-            substorage, = Jutul.submodel_evaluation_pair(storage, model, target)
-            for (k, v) in pairs(substorage.primary_variables)
-                Jutul.backend_copyto!(primary[target][k], v)
-            end
-        end
-        Jutul.synchronize(model.context)
+        copy_well_primary_variables!(wsol_storage, storage, model)
+        advanced = any(k -> model[k].domain.advanced, wsol_storage.facilities)
+        well_relaxation = advanced ? min(relaxation, 0.7) : relaxation
         converged, num_its = solve_well_system_with_fixed_reservoir(
             storage, model, dt, forces, executor,
-            wsol_storage.groups_and_linear_solvers, targets, iteration, relaxation,
-            il, max_well_iterations, config)
+            wsol_storage.groups_and_linear_solvers, targets, iteration, well_relaxation,
+            il, max_well_iterations, config;
+            update_voidage = advanced ? () -> update_facility_voidage!(wsol_storage, storage, model) : nothing)
         if converged
             if il > 0
                 jutul_message("Well solver", "Converged in $num_its iterations.")
             end
         else
-            # TODO: Should only cover non-converged wells.
-            for target in targets
-                substorage, = Jutul.submodel_evaluation_pair(storage, model, target)
-                for (k, v) in pairs(substorage.primary_variables)
-                    Jutul.backend_copyto!(v, primary[target][k])
-                end
-            end
-            Jutul.synchronize(model.context)
+            copy_well_primary_variables!(wsol_storage, storage, model; restore = true)
             Jutul.update_state_dependents!(storage, model, dt, forces,
                 update_secondary = true, targets = targets)
             if il > 0
@@ -91,10 +75,229 @@ function Jutul.prepare_step!(wsol_storage, wsol::PrepareStepWellSolver, storage,
     return (nothing, forces)
 end
 
-function solve_well_system_with_fixed_reservoir(storage, model, dt, forces, executor, groups_and_lsolve, targets, iteration, relaxation, il, max_well_iterations, config)
+function copy_well_primary_variables!(wsol, storage, model; restore = false)
+    primary = wsol.well_primary_variables
+    for target in wsol.targets
+        substorage, = Jutul.submodel_evaluation_pair(storage, model, target)
+        for (k, v) in pairs(substorage.primary_variables)
+            if restore
+                Jutul.backend_copyto!(v, primary[target][k])
+            else
+                Jutul.backend_copyto!(primary[target][k], v)
+            end
+        end
+    end
+    Jutul.synchronize(model.context)
+end
+
+function potential_basis(facility, state, i, well)
+    cfg = state.WellGroupConfiguration
+    schedule = cfg.schedule
+    if !isnothing(schedule)
+        return schedule.well_group[i] == 0 ? nothing : schedule.well_basis[i]
+    end
+    group = get(facility.domain.well_to_group, well, nothing)
+    if isnothing(group) || !facility.domain.use_potentials[group]
+        return nothing
+    end
+    target = cfg.requested_controls[well].target
+    if target isa GroupRateTarget
+        return translate_target_to_symbol(individual_rate_target(target), shortname = true)
+    end
+    for (name, val) in pairs(something(current_limits(cfg, well), (;)))
+        if startswith(String(name), "group_")
+            t = well_target_information(name).type(val)
+            return translate_target_to_symbol(individual_rate_target(t), shortname = true)
+        end
+    end
+    return nothing
+end
+
+function update_well_potentials!(wsol, storage, model, dt, forces, config, executor)
+    selected = Tuple{Symbol, Int, Symbol}[]
+    vfp_starts = Dict{Tuple{Symbol, Int}, Float64}()
+    vfp_guesses = NamedTuple[]
+    saved = Dict{Symbol, Any}()
+    for key in wsol.facilities
+        substorage, facility = Jutul.submodel_evaluation_pair(storage, model, key)
+        state = substorage.state
+        haskey(state, :WellPotential) || continue
+        for (i, well) in enumerate(facility.domain.well_symbols)
+            cfg = state.WellGroupConfiguration
+            ctrl = cfg.requested_controls[well]
+            ctrl isa DisabledControl && continue
+            basis = potential_basis(facility, state, i, well)
+            schedule = cfg.schedule
+            vfp = isnothing(schedule) ? nothing : schedule.vfp[i]
+            if !isnothing(vfp) && isfinite(vfp.thp_limit) && abs(value(state.TotalSurfaceMassRate[i])) < 1e-8
+                vfp_starts[(key, i)] = value(state.BottomHolePressure[i])
+                basis = isnothing(basis) ? :rate : basis
+            end
+            if !isnothing(basis)
+                push!(selected, (key, i, basis))
+            end
+        end
+    end
+    isempty(selected) && return nothing
+    copy_well_primary_variables!(wsol, storage, model)
+    try
+        for key in wsol.facilities
+            substorage, facility = Jutul.submodel_evaluation_pair(storage, model, key)
+            state = substorage.state
+            cfg = state.WellGroupConfiguration
+            saved[key] = copy(cfg.operating_controls)
+            cfg.solving_potentials = true
+            for (i, well) in enumerate(facility.domain.well_symbols)
+                ctrl = cfg.requested_controls[well]
+                if ctrl isa DisabledControl
+                    cfg.operating_controls[well] = ctrl
+                    continue
+                end
+                default_bhp = if ctrl.target isa BottomHolePressureTarget
+                    ctrl.target.value
+                elseif ctrl isa ProducerControl
+                    DEFAULT_MINIMUM_PRESSURE
+                else
+                    6895*si_unit(:bar)
+                end
+                limits = something(current_limits(cfg, well), (;))
+                bhp = get(limits, :bhp, default_bhp)
+                cfg.operating_controls[well] = replace_target(ctrl, BottomHolePressureTarget(bhp))
+                wkey = WellMerging.merged_well_key(model, well)
+                # Initialize near the prescribed BHP so a distant default
+                # injection limit does not consume the pressure step budget.
+                if wkey == well
+                    wstorage, _ = Jutul.submodel_evaluation_pair(storage, model, wkey)
+                    pressure = wstorage.state.Pressure
+                    shift = bhp - value(first(pressure))
+                    for j in eachindex(pressure)
+                        pressure[j] = Jutul.replace_value(pressure[j], max(value(pressure[j]) + shift, DEFAULT_MINIMUM_PRESSURE))
+                    end
+                    state.BottomHolePressure[i] = Jutul.replace_value(state.BottomHolePressure[i], bhp)
+                end
+            end
+        end
+        ok, _ = solve_well_system_with_fixed_reservoir(
+            storage, model, dt, forces, executor, wsol.groups_and_linear_solvers, wsol.targets,
+            1, 1.0, config[:well_info_level], config[:well_potential_iterations], config;
+            update_first = true)
+        if ok
+            for (key, i, basis) in selected
+                substorage, facility = Jutul.submodel_evaluation_pair(storage, model, key)
+                state = substorage.state
+                cfg = state.WellGroupConfiguration
+                schedule = cfg.schedule
+                well = facility.domain.well_symbols[i]
+                potential = abs(value(advanced_well_rate(facility, state, i, basis)))
+                if !isnothing(schedule)
+                    if schedule.well_guide[i] > 0
+                        potential = schedule.well_guide[i]
+                    elseif !isnothing(schedule.guide_formula) && cfg.requested_controls[well] isa ProducerControl
+                        cond = FacilityVariablesForWell(facility, state, well; drop_ad = true)
+                        potential = facility_guide_rate(schedule.guide_formula, abs(cond.surface_aqueous_rate),
+                            abs(cond.surface_liquid_rate), abs(cond.surface_vapor_rate))
+                    end
+                    potential *= schedule.well_guide_scale[i]
+                end
+                state.WellPotential[i] = Jutul.replace_value(state.WellPotential[i], potential)
+                if haskey(vfp_starts, (key, i))
+                    cond = FacilityVariablesForWell(facility, state, well; drop_ad = true)
+                    vfp = schedule.vfp[i]
+                    qv = value(state.WellReservoirVolumeRate[i])
+                    density = clamp(abs(cond.total_mass_rate)/max(abs(qv), 1e-12), 1.0, 2500.0)
+                    start = vfp_starts[(key, i)]
+                    direction = cfg.requested_controls[well] isa InjectorControl ? 1 : -1
+                    fraction = vfp_flow_fraction(vfp, vfp.thp_limit,
+                        cond.surface_aqueous_rate, cond.surface_liquid_rate, cond.surface_vapor_rate,
+                        density, start, cond.bottom_hole_pressure, direction)
+                    if fraction > 0
+                        bhp = start + fraction*(cond.bottom_hole_pressure - start)
+                        phase = fraction.*value.(state.SurfacePhaseRates[:, i])
+                        component = fraction.*value.(state.SurfaceComponentRates[:, i])
+                        push!(vfp_guesses, (; key, i, well, bhp, start, phase, component,
+                            mass = fraction*cond.total_mass_rate, volume = fraction*qv, thp = vfp.thp_limit))
+                    end
+                end
+            end
+        elseif config[:well_info_level] >= 0
+            jutul_message("Well potentials", "The BHP-limited solve did not converge. Keeping the previous potentials.", color = :yellow)
+        end
+    catch e
+        if e isa LinearAlgebra.SingularException
+            if config[:well_info_level] >= 0
+                jutul_message("Well potentials", "The BHP-limited Jacobian was singular. Keeping the previous potentials.", color = :yellow)
+            end
+        else
+            rethrow()
+        end
+    finally
+        for (key, operating) in saved
+            substorage, = Jutul.submodel_evaluation_pair(storage, model, key)
+            cfg = substorage.state.WellGroupConfiguration
+            merge!(cfg.operating_controls, operating)
+            cfg.solving_potentials = false
+        end
+        copy_well_primary_variables!(wsol, storage, model; restore = true)
+        Jutul.update_secondary_variables!(storage, model; targets = wsol.targets)
+    end
+    for guess in vfp_guesses
+        seed_vfp_solution!(storage, model, guess)
+    end
+    return nothing
+end
+
+function seed_vfp_solution!(storage, model, guess)
+    (; key, i, well, bhp, start, thp, phase, component, mass, volume) = guess
+    substorage, = Jutul.submodel_evaluation_pair(storage, model, key)
+    state = substorage.state
+    for (k, v) in ((:BottomHolePressure, bhp), (:TubingHeadPressure, thp),
+            (:TotalSurfaceMassRate, mass), (:WellReservoirVolumeRate, volume))
+        state[k][i] = Jutul.replace_value(state[k][i], v)
+    end
+    for (rates, reference) in ((state.SurfacePhaseRates, phase), (state.SurfaceComponentRates, component))
+        for j in eachindex(reference)
+            rates[j, i] = Jutul.replace_value(rates[j, i], reference[j])
+        end
+    end
+    if WellMerging.merged_well_key(model, well) == well
+        wstorage, = Jutul.submodel_evaluation_pair(storage, model, well)
+        pressure = wstorage.state.Pressure
+        for j in eachindex(pressure)
+            p = max(value(pressure[j]) + bhp - start, DEFAULT_MINIMUM_PRESSURE)
+            pressure[j] = Jutul.replace_value(pressure[j], p)
+        end
+    end
+    return nothing
+end
+
+function seed_group_multipliers!(wsol, storage, model)
+    for key in wsol.facilities
+        substorage, facility = Jutul.submodel_evaluation_pair(storage, model, key)
+        seed_group_multipliers!(substorage.state, facility)
+    end
+    return nothing
+end
+
+function update_facility_voidage!(wsol, storage, model)
+    for key in wsol.facilities
+        substorage, = Jutul.submodel_evaluation_pair(storage, model, key)
+        state = substorage.state
+        schedule = state.WellGroupConfiguration.schedule
+        if !isnothing(schedule)
+            update_voidage_replacement!(state, schedule)
+        end
+    end
+    return nothing
+end
+
+function solve_well_system_with_fixed_reservoir(storage, model, dt, forces, executor,
+        groups_and_lsolve, targets, iteration, relaxation, il, max_well_iterations, config;
+        update_first = false, update_voidage = nothing)
+    advanced = any(k -> model[k].domain isa WellGroup && model[k].domain.advanced, targets)
     for well_it in 1:max_well_iterations
+        !isnothing(update_voidage) && update_voidage()
         Jutul.update_state_dependents!(storage, model, dt, forces,
-            update_secondary = well_it > 1,
+            update_secondary = update_first || well_it > 1,
             targets = targets
         )
         Jutul.update_linearized_system!(storage, model, executor, targets = targets)
@@ -123,6 +326,12 @@ function solve_well_system_with_fixed_reservoir(storage, model, dt, forces, exec
                 for (k, ok_i) in zip(targets, ok)
                     if !ok_i
                         jutul_message("$k", "Not converged", color = :dark_gray)
+                        if il > 2
+                            substorage, _ = Jutul.submodel_evaluation_pair(storage, model, k)
+                            for (name, residual) in pairs(substorage.views.equations)
+                                jutul_message("$name", string(maximum(abs, residual)), color = :dark_gray)
+                            end
+                        end
                     end
                 end
             end
@@ -133,9 +342,63 @@ function solve_well_system_with_fixed_reservoir(storage, model, dt, forces, exec
         for (g, lsolve) in groups_and_lsolve
             lsys = storage.LinearizedSystem[g, g]
             recorder = storage.recorder
-            linear_solve!(lsys, lsolve, model, storage, dt, recorder, executor)
+            try
+                linear_solve!(lsys, lsolve, model, storage, dt, recorder, executor)
+            catch e
+                if !(advanced && e isa LinearAlgebra.SingularException && lsys.jac isa SparseMatrixCSC)
+                    rethrow()
+                end
+                # A change of active constraints can leave a multiplier
+                # locally undetermined. A rank-revealing solve still takes
+                # the step determined by the remaining equations.
+                lsolve.F = nothing
+                lsys.dx .= -(qr(lsys.jac) \ lsys.r)
+                all(isfinite, lsys.dx) || return (false, well_it)
+            end
         end
         update = Jutul.update_primary_variables!(storage, model; targets = targets, relaxation = relaxation)
     end
     return (false, max_well_iterations)
+end
+
+"""
+    simulate_facility(case; well_iterations = 60, kwarg...)
+
+Run the well and facility equations over the case schedule with the reservoir
+primary variables held at their initial values. Each schedule step returns
+the usual output state, including the group rates and, when configured, tubing
+head pressures. The well state is advanced between steps.
+
+Additional keywords are passed to [`setup_reservoir_simulator`](@ref).
+"""
+function simulate_facility(case::JutulCase; well_iterations = 60, kwarg...)
+    sim, config = setup_reservoir_simulator(case; presolve_wells = true, well_iterations, kwarg...)
+    model = sim.model
+    storage = sim.storage
+    _, wsol = Jutul.get_prepare_step_handler(storage)
+    executor = Jutul.default_executor()
+    recorder = storage.recorder
+    forces, per_step = Jutul.preprocess_forces(sim, case.forces)
+    Jutul.initialize_before_first_timestep!(sim, first(case.dt))
+    states = []
+    for (i, dt) in enumerate(case.dt)
+        force = Jutul.forces_for_timestep(sim, forces, case.dt, i; per_step)
+        Jutul.recorder_start_step!(recorder, dt, :global)
+        Jutul.recorder_start_step!(recorder, dt, :local)
+        time = Jutul.recorder_current_time(recorder, :global) + dt
+        Jutul.update_before_step!(sim, dt, force; time, recorder)
+        update_well_potentials!(wsol, storage, model, dt, force, config, executor)
+        update_facility_voidage!(wsol, storage, model)
+        seed_group_multipliers!(wsol, storage, model)
+        ok, _ = solve_well_system_with_fixed_reservoir(
+            storage, model, dt, force, executor, wsol.groups_and_linear_solvers,
+            wsol.targets, 1, 0.7, config[:well_info_level], well_iterations, config;
+            update_first = true, update_voidage = () -> update_facility_voidage!(wsol, storage, model))
+        ok || error("The facility solve with a fixed reservoir did not converge at schedule step $i.")
+        Jutul.update_after_step!(storage, model, dt, force; time, targets = wsol.targets)
+        push!(states, Jutul.get_output_state(sim))
+        Jutul.recorder_log_step!(recorder, true, :local)
+        Jutul.recorder_log_step!(recorder, true, :global)
+    end
+    return states
 end

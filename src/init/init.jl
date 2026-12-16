@@ -720,13 +720,15 @@ function parse_state0_equil(model, datafile; normalize = :sum, cell_nz = 1)
                             rv_max_at_contact = sys.rv_max[preg](datum_pressure)
                             rv = z -> rv_max_at_contact
                         else
-                            if haskey(sol, "PDVD")
-                                @warn "PDVD not supported for RV initialization, setting to zero."
-                                rv = z -> 0.0
-                            elseif haskey(sol, "RVVD")
+                            if haskey(sol, "RVVD")
                                 rvvd = sol["RVVD"][ereg]
                                 z = rvvd[:, 1]
                                 Rv = rvvd[:, 2]
+                                rv = get_1d_interpolator(z, Rv_scale.*Rv)
+                            elseif haskey(sol, "PDVD")
+                                pdvd = sol["PDVD"][ereg]
+                                z = pdvd[:, 1]
+                                Rv = sys.rv_max[preg].(pdvd[:, 2])
                                 rv = get_1d_interpolator(z, Rv_scale.*Rv)
                             else
                                 # TODO: Should maybe be the pressure at GOC not datum

@@ -1,4 +1,5 @@
 include("mrst_input.jl")
 include("group_controls.jl")
+include("facility_schedule.jl")
 include("data_input.jl")
 include("converter.jl")

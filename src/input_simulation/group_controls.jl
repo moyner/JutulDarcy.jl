@@ -40,7 +40,7 @@ function deck_group_control(rec, injection = false)
             return nothing
         end
         !isfinite(rec[9]) && isempty(rec[10]) || throw(ArgumentError("GCONPROD $group: explicit group guide rates are not supported."))
-        all(p -> p in ("NONE", "RATE"), rec[[7, 11, 12, 13]]) ||
+        all(p -> p in ("", "NONE", "RATE"), rec[[7, 11, 12, 13]]) ||
             throw(ArgumentError("GCONPROD $group: only RATE exceed procedures are supported."))
         isfinite(rec[14]) && throw(ArgumentError("GCONPROD $group: reservoir-volume group constraints are not supported."))
         if mode == "FLD"
@@ -53,14 +53,7 @@ function deck_group_control(rec, injection = false)
         target = types[ix](-rate)
         limits = as_limit(target)
         for (i, Target) in enumerate(types)
-            # The parser uses NONE for both omitted and explicit procedures.
-            # Those mean different things when the general procedure is RATE.
-            # Require an explicit procedure for additional phase constraints
-            # until that distinction is retained by the parser.
-            if i != ix && i != 1 && isfinite(rec[i + 2]) && rec[7] == "RATE" && rec[9 + i] == "NONE"
-                throw(ArgumentError("GCONPROD $group: the parser cannot distinguish defaulted and explicit NONE exceed procedures. Specify RATE explicitly for additional phase constraints."))
-            end
-            if i == 1 || rec[9 + i] == "NONE"
+            if i == 1 || isempty(rec[9 + i])
                 procedure = rec[7]
             else
                 procedure = rec[9 + i]

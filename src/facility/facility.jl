@@ -14,6 +14,8 @@ include("types.jl")
 include("wells/wells.jl")
 include("controls.jl")
 include("wellgroups.jl")
+include("vfp.jl")
+include("advanced_facility.jl")
 include("cross_terms.jl")
 include("wells/merge.jl")
 using .WellMerging: merge_similar_wells

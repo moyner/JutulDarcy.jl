@@ -367,6 +367,9 @@ function setup_reservoir_state(model::MultiModel, equil::Union{Missing, Vector, 
                 end
             end
             init_arg[:BottomHolePressure] = bh
+            if W.domain.advanced
+                init_arg[:TubingHeadPressure] = copy(bh)
+            end
             if is_thermal
                 init_arg[:SurfaceTemperature] = temp
                 init_arg[:SurfaceEnthalpy] = enth

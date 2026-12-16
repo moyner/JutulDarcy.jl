@@ -8,6 +8,7 @@ get_phases(sys::FacilitySystem) = get_phases(sys.multiphase)
 
 abstract type SurfaceFacilityDomain <: JutulDomain end
 abstract type WellControllerDomain <: SurfaceFacilityDomain end
+abstract type AbstractFacilitySchedule end
 
 const FacilityModel = SimulationModel{<:SurfaceFacilityDomain, <:AbstractFacilitySystem, <:Any, <:Any}
 
@@ -21,6 +22,11 @@ mutable struct WellGroup <: WellControllerDomain
     group_to_wells::Dict{Symbol, Vector{Symbol}}
     group_to_well_numbers::Dict{Symbol, Vector{Int}}
     use_potentials::Dict{Symbol, Bool}
+    group_symbols::Vector{Symbol}
+    advanced::Bool
+    group_well_stencils::Vector{Vector{Int}}
+    group_stencils::Vector{Vector{Int}}
+    well_group_stencils::Vector{Vector{Int}}
 end
 
 """
@@ -34,6 +40,8 @@ under group control. Wells at individual limits use their current rates.
 function WellGroup(wells::Vector{Symbol};
         groups = Dict{Symbol, Vector{Symbol}}(),
         use_potentials = Dict{Symbol, Bool}(),
+        group_symbols = sort!(collect(keys(groups))),
+        advanced = false,
         can_shut_wells = true,
         can_shut_injectors = can_shut_wells,
         can_shut_producers = can_shut_wells
@@ -56,7 +64,12 @@ function WellGroup(wells::Vector{Symbol};
             push!(group_to_well_numbers[group], idx)
         end
     end
-    return WellGroup(wells, can_shut_producers, can_shut_injectors, well_to_group, group_to_wells, group_to_well_numbers, group_use_potentials)
+    group_well_stencils = [copy(get(group_to_well_numbers, g, Int[])) for g in group_symbols]
+    group_stencils = [Int[] for g in group_symbols]
+    well_group_stencils = [Int[] for w in wells]
+    return WellGroup(wells, can_shut_producers, can_shut_injectors, well_to_group,
+        group_to_wells, group_to_well_numbers, group_use_potentials, group_symbols, advanced,
+        group_well_stencils, group_stencils, well_group_stencils)
 end
 
 struct FacilityVariablesForWell{T}
@@ -107,6 +120,49 @@ end
 const WellGroupModel = SimulationModel{WellGroup, <:Any, <:Any, <:Any}
 
 struct Wells <: JutulEntity end
+struct FacilityGroups <: JutulEntity end
+
+struct WellPotential <: ScalarVariable end
+Jutul.associated_entity(::WellPotential) = Wells()
+Jutul.default_value(model, ::WellPotential) = 1.0
+
+struct GroupSurfaceRates{Kind} <: JutulVariables end
+struct GroupRateBalance{Kind} <: JutulEquation end
+Jutul.associated_entity(::GroupSurfaceRates) = FacilityGroups()
+Jutul.associated_entity(::GroupRateBalance) = FacilityGroups()
+Jutul.local_discretization(::GroupRateBalance, i) = nothing
+
+struct WellReservoirVolumeRate <: ScalarVariable end
+Jutul.associated_entity(::WellReservoirVolumeRate) = Wells()
+
+struct WellReservoirVolumeRateEquation <: JutulEquation end
+Jutul.associated_entity(::WellReservoirVolumeRateEquation) = Wells()
+Jutul.local_discretization(::WellReservoirVolumeRateEquation, i) = nothing
+
+struct TubingHeadPressure <: ScalarVariable end
+Jutul.associated_entity(::TubingHeadPressure) = Wells()
+Jutul.variable_scale(::TubingHeadPressure) = si_unit(:bar)
+
+struct TubingHeadPressureEquation <: JutulEquation end
+Jutul.associated_entity(::TubingHeadPressureEquation) = Wells()
+Jutul.local_discretization(::TubingHeadPressureEquation, i) = nothing
+
+struct GroupRateMultiplier <: ScalarVariable end
+Jutul.associated_entity(::GroupRateMultiplier) = FacilityGroups()
+Jutul.minimum_value(::GroupRateMultiplier) = 0.0
+Jutul.maximum_value(::GroupRateMultiplier) = 1.0
+Jutul.default_value(model, ::GroupRateMultiplier) = 1.0
+
+struct GroupAllocationEquation <: JutulEquation end
+Jutul.associated_entity(::GroupAllocationEquation) = FacilityGroups()
+Jutul.local_discretization(::GroupAllocationEquation, i) = nothing
+
+struct VoidageReplacementRate <: ScalarVariable end
+Jutul.associated_entity(::VoidageReplacementRate) = FacilityGroups()
+
+# The group variables are algebraic. Default initialization also allows a
+# well-only state from an earlier run to initialize a model with group balances.
+Jutul.need_default_primary(model, ::Union{GroupSurfaceRates, GroupRateMultiplier, WellReservoirVolumeRate, TubingHeadPressure}) = false
 
 struct SurfacePhaseRates{T} <: JutulVariables
     phases::T
@@ -211,6 +267,16 @@ end
 abstract type WellTarget end
 abstract type SurfaceVolumeTarget <: WellTarget end
 abstract type GroupRateTarget <: WellTarget end
+
+struct TubingHeadPressureTarget <: WellTarget
+    value::Float64
+end
+
+function well_target_information(::Union{TubingHeadPressureTarget, Val{:thp}})
+    return well_target_information(symbol = :thp, description = "Tubing head pressure",
+        explanation = "Well pressure at the tubing head.", unit_type = :pressure,
+        unit_label = "Pa", type = TubingHeadPressureTarget, is_rate = false)
+end
 
 """
     Perforations()
@@ -987,8 +1053,13 @@ mutable struct WellGroupConfiguration{T, O, L}
     const requested_controls::O # The requested control (which may be different if limits are hit)
     const limits::L             # Operating limits for the wells
     step_index::Int             # Internal book-keeping of what step we are at
-    function WellGroupConfiguration(; operating, limits, requested = operating, step = 0)
-        new{typeof(operating), typeof(requested), typeof(limits)}(operating, requested, limits, step)
+    schedule::Union{Nothing, AbstractFacilitySchedule}
+    solving_potentials::Bool
+    group_control_scale::Vector{Float64}
+    function WellGroupConfiguration(; operating, limits, requested = operating, step = 0,
+            schedule = nothing, group_control_scale = Float64[])
+        new{typeof(operating), typeof(requested), typeof(limits)}(
+            operating, requested, limits, step, schedule, false, group_control_scale)
     end
 end
 
@@ -1019,7 +1090,9 @@ function Base.copy(c::WellGroupConfiguration)
         operating = copy(c.operating_controls),
         requested = copy(c.requested_controls),
         limits = copy(c.limits),
-        step = c.step_index
+        step = c.step_index,
+        schedule = c.schedule,
+        group_control_scale = copy(c.group_control_scale)
     )
 end
 
@@ -1038,6 +1111,9 @@ function Jutul.update_values!(old::WellGroupConfiguration, new::WellGroupConfigu
         old.limits[k] = v
     end
     old.step_index = new.step_index
+    old.schedule = new.schedule
+    old.solving_potentials = new.solving_potentials
+    old.group_control_scale = copy(new.group_control_scale)
     return old
 end
 

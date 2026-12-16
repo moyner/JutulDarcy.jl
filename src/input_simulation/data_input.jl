@@ -39,14 +39,19 @@ OPM CO2STORE/CO2STOR decks without dissolution or vaporization keywords default
 to immiscible CO2-brine physics. Set `co2_physics=:kvalue` to override this and
 allow both dissolution and vaporization.
 
-Surface-rate `GCONPROD` and `GCONINJE` controls are mapped to well groups,
-including individual well limits and `GRUPTREE` ancestor lookup. Production
-groups are named `<group>_PRODUCTION`, and injection groups `<group>_<phase>`.
-Nested group constraints, dynamic allocation-group membership, guide-rate
-overrides and reservoir-volume group controls are not supported. Additional
-water, gas or liquid RATE constraints require explicit exceed procedures;
-defaulted and explicit NONE procedures are currently indistinguishable in the
-parser. Constraints under NONE control are not supported.
+Set `advanced_facility = true` to enable coupled group balances, nested group
+limits, reinjection, voidage replacement and VFP tubing-head pressures. The
+facility output has surface component, surface phase and reservoir-volume
+rates for each production and injection group. Their indices follow
+`case.model[:Facility].domain.group_symbols`. Use [`simulate_facility`](@ref)
+to exercise these controls with the reservoir state held fixed.
+The advanced facility enforces a `WELL` exceed action as a continuous group
+rate cap.
+
+The default facility handles flat surface-rate `GCONPROD` and `GCONINJE`
+allocation groups with individual well limits and `GRUPTREE` ancestor lookup.
+Production groups are named `<group>_PRODUCTION`, and injection groups
+`<group>_<phase>`.
 """
 function setup_case_from_data_file(
         fn;
@@ -108,6 +113,8 @@ is [`setup_case_from_data_file`](@ref).
   cells and their vertical connections according to the deck settings.
 - `include_tracers = true` adds passive tracers defined by `TRACER` to the
   model. The `POLYMER` keyword activates polymer independently.
+- `advanced_facility = false` selects the coupled facility equations when set
+  to `true`. Enable it for nested allocation or VFP controls.
 - `cell_nz = 1` sets the number of depth samples per cell for `EQUIL`
   initialization. Use `1` or `missing` for one sample at the cell depth, or an
   integer greater than one to average over several depths.
@@ -127,6 +134,7 @@ function setup_case_from_parsed_data(datafile;
         repair_zcorn = true,
         process_pinch = true,
         include_tracers = true,
+        advanced_facility::Bool = false,
         cell_nz = 1,
         kwarg...
     )
@@ -190,7 +198,8 @@ function setup_case_from_parsed_data(datafile;
         controls = limits = cstep = well_forces = missing
         dt = [1.0]
     else
-        wells, controls, limits, cstep, dt, well_forces, deck_groups = parse_schedule(domain, sys_facility, datafile; well_type, include_groups = true)
+        wells, controls, limits, cstep, dt, well_forces, deck_groups = parse_schedule(
+            domain, sys_facility, datafile; well_type, include_groups = true, advanced_facility)
         if skip_wells
             empty!(wells)
         end
@@ -222,6 +231,9 @@ function setup_case_from_parsed_data(datafile;
     end
     if !skip_wells && !isempty(deck_groups) && !haskey(kwarg, :well_groups)
         extra_arg[:well_groups] = deck_groups
+    end
+    if advanced_facility && !isempty(wells)
+        extra_arg[:facility_group_symbols] = deck_facility_group_symbols(datafile["SCHEDULE"])
     end
     if sys isa CompositionalSystem && haskey(props, "SSHIFTS")
         extra_arg[:facility_system] = FacilitySystem(sys_facility)
@@ -259,6 +271,7 @@ function setup_case_from_parsed_data(datafile;
         wells = wells,
         extra_out = false,
         wells_systems = wells_systems,
+        advanced_facility = advanced_facility,
         kwarg...,
         extra_arg...
     )
@@ -647,19 +660,21 @@ function compdat_to_connection_factors(domain, wspec, v, step; sort = true, orde
         W_i = WI[i]
         is_defaulted = isnan(W_i) || W_i < 0.0
         push!(WI_is_defaulted, is_defaulted)
-        if is_defaulted
+        input_skin = get(v[ij_ix[i]], :input_skin, skin[i])
+        if is_defaulted || input_skin != skin[i]
             c = wc[i]
             if K isa AbstractVector
                 k_i = K[c]
             else
                 k_i = K[:, c]
             end
-            WI[i] = compute_peaceman_index(domain, k_i, radius[i], c, dir[i];
-                skin = skin[i],
+            peaceman(s) = compute_peaceman_index(domain, k_i, radius[i], c, dir[i];
+                skin = s,
                 Kh = Kh[i],
                 net_to_gross = net_to_gross[i],
                 drainage_radius = drainage_radius[i]
             )
+            WI[i] = is_defaulted ? peaceman(skin[i]) : W_i*peaceman(skin[i])/peaceman(input_skin)
         end
     end
 
@@ -680,10 +695,11 @@ function compdat_to_connection_factors(domain, wspec, v, step; sort = true, orde
     return (wc[ix], WI[ix], open[ix], mul[ix], fresh[ix], data)
 end
 
-function parse_schedule(domain, runspec, props, schedule, sys; well_type = :data, include_groups = false)
+function parse_schedule(domain, runspec, props, schedule, sys; well_type = :data,
+        include_groups = false, advanced_facility = false)
     G = physical_representation(domain)
     ijk_lookup = ijk_lookup_dict(G)
-    parsed = parse_control_steps(runspec, props, schedule, sys)
+    parsed = parse_control_steps(runspec, props, schedule, sys; advanced_facility)
     dt, cstep, controls, status, completions, msdata, limits = parsed
     isempty(dt) && throw(ArgumentError("SCHEDULE contains no report steps (TSTEP, DATES or TIME); nothing to simulate."))
     completions, bad_wells = filter_inactive_completions!(completions, G, ijk_lookup)
@@ -821,6 +837,8 @@ function parse_forces(model, datafile, sys, wells, controls, limits, cstep, dt, 
         return setup_reservoir_forces(model, bc = bc, sources = sources)
     end
     forces = []
+    schedules = haskey(model.models, :Facility) && model[:Facility].domain.advanced ?
+        parse_facility_schedules(model, datafile) : nothing
     @assert length(controls) == length(limits) == length(well_forces)
     i = 0
     for (ctrl, lim, wforce) in zip(controls, limits, well_forces)
@@ -845,6 +863,7 @@ function parse_forces(model, datafile, sys, wells, controls, limits, cstep, dt, 
             sources = sources,
             control = ctrl_s,
             limits = lim_s,
+            facility_schedule = isnothing(schedules) ? nothing : schedules[i],
             pairs(wforce)...)
         push!(forces, f)
     end
@@ -1949,13 +1968,17 @@ function parse_schedule(domain, sys, datafile; kwarg...)
     return parse_schedule(domain, datafile["RUNSPEC"], props, schedule, sys; kwarg...)
 end
 
-function parse_control_steps(runspec, props, schedule, sys)
+function parse_control_steps(runspec, props, schedule, sys; advanced_facility = false)
     rho_s = reference_densities(sys)
     phases = get_phases(sys)
 
     wells = schedule["WELSPECS"]
     steps = schedule["STEPS"]
-    group_plan = parse_deck_group_steps(schedule)
+    group_plan = if advanced_facility
+        (steps = [Dict{String, Any}() for _ in steps], groups = Dict{Symbol, Vector{Symbol}}())
+    else
+        parse_deck_group_steps(schedule)
+    end
     group_requested = Set{String}()
     active_tracers = data_file_active_tracers(runspec, props)
     if !isempty(steps) && length(keys(steps[end])) == 0
@@ -2043,6 +2066,9 @@ function parse_control_steps(runspec, props, schedule, sys)
         name = wk[1]
         flag_ix = ifelse(key in ("WCONPROD", "WCONHIST"), 2, 3)
         mode = key == "WCONINJH" ? wk[12] : wk[flag_ix + 1]
+        if !advanced_facility && mode == "THP" && !(wk[flag_ix] in ("SHUT", "STOP"))
+            throw(ArgumentError("THP control for $name requires advanced_facility = true."))
+        end
         history_bhp_limit = 1.01*si_unit(:atm)
         if key == "WCONHIST"
             previous_key, previous_mode = get(previous_production, name, ("", ""))
@@ -2066,7 +2092,7 @@ function parse_control_steps(runspec, props, schedule, sys)
         if !isnothing(spec)
             group_target = spec.target
         end
-        return keyword_to_control(sys, streams, wk, key;
+        control, well_limits, status = keyword_to_control(sys, streams, wk, key;
             group_target = group_target,
             default_bhp = default_bhp,
             history_bhp_limit = history_bhp_limit,
@@ -2076,6 +2102,13 @@ function parse_control_steps(runspec, props, schedule, sys)
             tracer_concentrations = tracer_concentrations[name],
             tracers = active_tracers
         )
+        if advanced_facility && key == "WCONPROD" && control isa ProducerControl && isfinite(wk[8])
+            well_limits = merge(well_limits, (resv_rate = -abs(wk[8]),))
+            if control.target isa ReservoirVoidageTarget
+                control = replace_target(control, TotalReservoirRateTarget(control.target.value))
+            end
+        end
+        return control, well_limits, status
     end
     for (ctrl_ix, step) in enumerate(steps)
         group_specs = group_plan.steps[ctrl_ix]
@@ -2178,6 +2211,16 @@ function parse_control_steps(runspec, props, schedule, sys)
                             ctrl = ctrl_ix)
                     end
                 end
+            elseif key == "CSKIN"
+                for (name, iw, jw, upper, lower, skin) in kword
+                    entry = compdat[name]
+                    for (ijk, perf) in pairs(entry)
+                        i, j, k = ijk
+                        (iw <= 0 || iw == i) && (jw <= 0 || jw == j) || continue
+                        (upper <= 0 || upper <= k) && (lower <= 0 || k <= lower) || continue
+                        entry[ijk] = merge(perf, (skin = skin, input_skin = get(perf, :input_skin, perf.skin)))
+                    end
+                end
             elseif key == "WPIMULT"
                 for record in kword
                     name, factor, iw, jw, kw, first_perf, last_perf = record
@@ -2233,6 +2276,10 @@ function parse_control_steps(runspec, props, schedule, sys)
                 end
             elseif key == "WELTARG"
                 for wk in kword
+                    if advanced_facility && wk[2] == "THP" && !(controls[wk[1]].target isa TubingHeadPressureTarget)
+                        # The table and its limits are carried by the facility schedule.
+                        continue
+                    end
                     controls, limits = apply_weltarg!(controls, limits, wk)
                     name, mode, value = wk
                     previous_key, _ = get(previous_production, name, ("", ""))
@@ -2244,7 +2291,8 @@ function parse_control_steps(runspec, props, schedule, sys)
                 set_active_controls!(active_controls, controls)
             elseif key == "TUNING"
                 # Initial settings are applied in setup_reservoir_simulator.
-            elseif key in skip || key in ("GRUPTREE", "GCONPROD", "GCONINJE", "WGRUPCON")
+            elseif key in skip || key in ("GRUPTREE", "GCONPROD", "GCONINJE", "WGRUPCON") ||
+                    (advanced_facility && key in ("VFPPROD", "VFPINJ", "WVFPDP", "GEFAC", "GUIDERAT"))
                 # Already handled
             elseif key == "WSEGVALV"
                 for rec in kword
@@ -2271,7 +2319,8 @@ function parse_control_steps(runspec, props, schedule, sys)
             ctrl isa DisabledControl && continue
             if isnothing(spec)
                 lim = limits[name]
-                bhp = get(something(lim, (;)), :bhp, DEFAULT_MINIMUM_PRESSURE)
+                default = ctrl isa InjectorControl ? 6895*si_unit(:bar) : DEFAULT_MINIMUM_PRESSURE
+                bhp = get(something(lim, (;)), :bhp, default)
                 target = BottomHolePressureTarget(bhp)
             else
                 target = spec.target
@@ -2467,7 +2516,7 @@ function keyword_to_control(sys, streams, kw, ::Val{:WCONPROD}; default_bhp = no
     if !isnothing(default_bhp) && !isfinite(bhp)
         bhp = default_bhp[1]
     end
-    return producer_control(sys, flag, ctrl, orat, wrat, grat, lrat, bhp; resv = resv, kwarg...)
+    return producer_control(sys, flag, ctrl, orat, wrat, grat, lrat, bhp; resv = resv, thp = kw[10], kwarg...)
 end
 
 function keyword_to_control(sys, streams, kw, ::Val{:WCONHIST}; kwarg...)
@@ -2480,11 +2529,10 @@ function keyword_to_control(sys, streams, kw, ::Val{:WCONHIST}; kwarg...)
     wrat = kw[5]
     grat = kw[6]
     lrat = wrat + orat
-    # TODO: Pass thp on
     thp = kw[9]
     bhp = kw[10]
 
-    return producer_control(sys, flag, ctrl, orat, wrat, grat, lrat, bhp; is_hist = true, kwarg...)
+    return producer_control(sys, flag, ctrl, orat, wrat, grat, lrat, bhp; is_hist = true, thp, kwarg...)
 end
 
 function producer_limits(; bhp = Inf, lrat = Inf, orat = Inf, wrat = Inf, grat = Inf)
@@ -2507,7 +2555,7 @@ function producer_limits(; bhp = Inf, lrat = Inf, orat = Inf, wrat = Inf, grat =
     return NamedTuple(pairs(lims))
 end
 
-function producer_control(sys, flag, ctrl, orat, wrat, grat, lrat, bhp; is_hist = false, history_bhp_limit = 1.01*si_unit(:atm), temperature = NaN, resv = 0.0, tracers = String[], polymer = 0.0, tracer_concentrations = nothing, group_target = nothing, kwarg...)
+function producer_control(sys, flag, ctrl, orat, wrat, grat, lrat, bhp; is_hist = false, history_bhp_limit = 1.01*si_unit(:atm), temperature = NaN, resv = 0.0, thp = Inf, tracers = String[], polymer = 0.0, tracer_concentrations = nothing, group_target = nothing, kwarg...)
     rho_s = reference_densities(sys)
     phases = get_phases(sys)
 
@@ -2542,6 +2590,11 @@ function producer_control(sys, flag, ctrl, orat, wrat, grat, lrat, bhp; is_hist 
             self_val = bhp
             t = BottomHolePressureTarget(self_val)
             is_rate = false
+        elseif ctrl == "THP"
+            self_val = thp
+            isfinite(thp) && thp > 0 || throw(ArgumentError("THP mode requires a positive pressure target."))
+            t = TubingHeadPressureTarget(thp)
+            is_rate = false
         elseif ctrl == "RESV"
             if is_hist
                 t = HistoricalReservoirVoidageTarget(
@@ -2551,7 +2604,7 @@ function producer_control(sys, flag, ctrl, orat, wrat, grat, lrat, bhp; is_hist 
                 )
                 self_val = t.value
             else
-                self_val = resv
+                self_val = -abs(resv)
                 w = [1.0, 1.0, 1.0]
                 t = ReservoirVoidageTarget(self_val, w)
             end
@@ -2608,7 +2661,7 @@ function data_file_tracer_values(tracers, polymer, concentrations)
     end
 end
 
-function injector_control(sys, streams, name, flag, type, ctype, surf_rate, res_rate, bhp; is_hist = false, tracers = String[], polymer = 0.0, tracer_concentrations = Dict{String, Float64}(), group_target = nothing, kwarg...)
+function injector_control(sys, streams, name, flag, type, ctype, surf_rate, res_rate, bhp; is_hist = false, thp = Inf, tracers = String[], polymer = 0.0, tracer_concentrations = Dict{String, Float64}(), group_target = nothing, kwarg...)
     if occursin('*', flag)
         # This is a bit of a hack.
         flag = "OPEN"
@@ -2626,7 +2679,7 @@ function injector_control(sys, streams, name, flag, type, ctype, surf_rate, res_
         elseif ctype == "GRUP"
             is_rate = false
             if isnothing(group_target)
-                t = BottomHolePressureTarget(bhp)
+                t = BottomHolePressureTarget(isfinite(bhp) ? bhp : 6895*si_unit(:bar))
             else
                 t = group_target
             end
@@ -2638,6 +2691,10 @@ function injector_control(sys, streams, name, flag, type, ctype, surf_rate, res_
             else
                 well_is_disabled = true
             end
+        elseif ctype == "THP"
+            is_rate = false
+            isfinite(thp) && thp > 0 || throw(ArgumentError("THP mode requires a positive pressure target."))
+            t = TubingHeadPressureTarget(thp)
         elseif ctype == "RESV"
             is_rate = false
             if isfinite(res_rate) && res_rate >= 0
@@ -2780,7 +2837,7 @@ function keyword_to_control(sys, streams, kw, ::Val{:WCONINJE}; default_bhp = no
     if !isnothing(default_bhp) && !isfinite(bhp)
         bhp = default_bhp[2]
     end
-    return injector_control(sys, streams, name, flag, type, ctype, surf_rate, res_rate, bhp; kwarg...)
+    return injector_control(sys, streams, name, flag, type, ctype, surf_rate, res_rate, bhp; thp = kw[8], kwarg...)
 end
 
 function keyword_to_control(sys, streams, kw, ::Val{:WCONINJH}; kwarg...)
@@ -2792,7 +2849,7 @@ function keyword_to_control(sys, streams, kw, ::Val{:WCONINJH}; kwarg...)
     ctype = kw[12]
     # TODO: Expand to handle mixture etc.
     res_rate = Inf
-    return injector_control(sys, streams, name, flag, type, ctype, surf_rate, res_rate, bhp, is_hist = true; kwarg...)
+    return injector_control(sys, streams, name, flag, type, ctype, surf_rate, res_rate, bhp, is_hist = true; thp = kw[6], kwarg...)
 end
 
 function well_completion_sortperm(domain, head, order_t0::Union{Symbol, String}, wc, dir::AbstractVector{Symbol})
@@ -2934,8 +2991,9 @@ function apply_weltarg!(controls, limits, wk)
         is_injector = ctrl isa InjectorControl
         limit = limits[well]
         limit = OrderedDict{Symbol, Float64}(pairs(limit))
-        if ctype == "bhp"
-            new_target = BottomHolePressureTarget(value)
+        pressure_target = ctype in ("bhp", "thp")
+        if pressure_target
+            new_target = ctype == "bhp" ? BottomHolePressureTarget(value) : TubingHeadPressureTarget(value)
             limit[Symbol(ctype)] = value
         else
             if is_injector
@@ -2963,10 +3021,10 @@ function apply_weltarg!(controls, limits, wk)
         limits[well] = convert_to_immutable_storage(limit)
         old_sym = translate_target_to_symbol(ctrl.target, shortname = true)
         new_sym = translate_target_to_symbol(new_target, shortname = true)
-        if old_sym == new_sym || (is_zero_rate_control(ctrl) && ctype != "bhp")
+        if old_sym == new_sym || (is_zero_rate_control(ctrl) && !pressure_target)
             # Zero-rate deck controls use a total-rate equation. A subsequent
             # rate WELTARG must still be able to reopen them under its new target.
-            if ctype != "bhp" && abs(rate_target) < MIN_ACTIVE_WELL_RATE
+            if !pressure_target && abs(rate_target) < MIN_ACTIVE_WELL_RATE
                 new_target = TotalRateTarget(zero(rate_target))
             end
             controls[well] = replace_target(ctrl, new_target)
