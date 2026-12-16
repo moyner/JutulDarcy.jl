@@ -125,7 +125,11 @@ import JutulDarcy.MultiComponentFlash.Roots: find_zero, A42
 
 function hysteresis_impl(t::CarlsonHysteresis, drain, imb, s, s_max)
     kr_at_max = drain(s_max)
-    if imb isa PhaseRelativePermeability
+    if hysteresis_primal(kr_at_max) <= 0
+        # A reversal in the immobile interval stays immobile. Inverting
+        # the flat part of the imbibition table would divide by zero.
+        return zero(s + kr_at_max)
+    elseif imb isa PhaseRelativePermeability
         s_meet = Jutul.linear_interp(imb.k.F, imb.k.X, kr_at_max)
     else
         ϵ = convert(typeof(value(s_max)), 1e-4)

@@ -338,6 +338,17 @@ end
 
 ## Wetting phase hysteresis tests
 @testset "WettingPhaseHysteresis" begin
+    @testset "Carlson reversal at immobile saturation" begin
+        drain = PhaseRelativePermeability([0.0, 0.2, 0.8, 1.0], [0.0, 0.0, 0.9, 0.9])
+        imb = PhaseRelativePermeability([0.0, 0.3, 0.8, 1.0], [0.0, 0.0, 0.6, 0.6])
+        f(s, smax) = JutulDarcy.kr_hysteresis(JutulDarcy.CarlsonHysteresis(), drain, imb, s, smax)
+        for smax in (0.1, 0.2)
+            @test f(0.05, smax) == 0.0
+            @test ForwardDiff.derivative(s -> f(s, smax), 0.05) == 0.0
+            @test isfinite(ForwardDiff.derivative(s -> f(0.05, s), smax))
+        end
+        @test f(0.35, 0.5) ≈ 0.27
+    end
     @testset "Jargon at and below critical saturation" begin
         drain = PhaseRelativePermeability([0.0, 0.2, 1.0], [0.0, 0.0, 1.0])
         imb = PhaseRelativePermeability([0.0, 0.2, 1.0], [0.0, 0.0, 1.0])
