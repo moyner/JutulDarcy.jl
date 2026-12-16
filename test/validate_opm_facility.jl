@@ -5,10 +5,25 @@ using GeoEnergyIO, JutulDarcy
 using Statistics
 
 const FACILITY_REFERENCE_CASES = [
+    "gconinje/GCONINJE-01",
+    "gconinje/GCONINJE-02",
+    "gconinje/GCONINJE-03",
     "gconinje/GCONINJE-04",
     "gconinje/GCONINJE-05",
+    "gconprod/T1L",
+    "gconprod/T1W",
+    "gconprod/T2G",
+    "gconprod/T2O",
+    "grupcntl/GRUPCNTL-15",
     "resv_ctrl/GCONINJE_RESV_GAS-01",
-    "vfp/VFPINJ_WCONINJE-01"
+    "resv_ctrl/GCONINJE_RESV_GAS-02",
+    "resv_ctrl/WCONINJE_GAS-01",
+    "resv_ctrl/WCONINJE_GAS-02",
+    "vfp/VFPINJ_WCONINJE-01",
+    "vfp/VFPINJ_WCONINJH-01",
+    "vfp/VFPPROD_IGLR-01",
+    "vfp/WVFPDP-01",
+    "vfp/WVFPDP-02"
 ]
 const FACILITY_SUMMARY_RATES = (
     ("OPR", :orat, :PRODUCTION),
@@ -16,7 +31,9 @@ const FACILITY_SUMMARY_RATES = (
     ("GPR", :grat, :PRODUCTION),
     ("WIR", :wrat, :WATER),
     ("OIR", :orat, :OIL),
-    ("GIR", :grat, :GAS)
+    ("GIR", :grat, :GAS),
+    ("VPR", :resv, :PRODUCTION),
+    ("VIR", :resv, :INJECTION)
 )
 
 function compare_facility_summary(case, states, reference)
@@ -37,19 +54,33 @@ function compare_facility_summary(case, states, reference)
                 key = string(prefix, suffix)
                 haskey(output, key) || continue
                 if category == "WELLS"
-                    index = findfirst(==(Symbol(name)), model.domain.well_symbols)
-                    rate_key = :SurfacePhaseRates
+                    indices = findall(==(Symbol(name)), model.domain.well_symbols)
+                    rate_key = quantity == :resv ? :WellReservoirVolumeRate : :SurfacePhaseRates
                 else
-                    index = findfirst(==(Symbol(name, "_", stream)), groups)
-                    rate_key = :GroupSurfacePhaseRates
+                    streams = stream == :INJECTION ? (:WATER, :OIL, :GAS) : (stream,)
+                    indices = findall(in(Symbol(name, "_", s) for s in streams), groups)
+                    rate_key = quantity == :resv ? :GroupReservoirRates : :GroupSurfacePhaseRates
                 end
-                isnothing(index) && continue
-                unit = startswith(suffix, "G") ? :gas_rate_surface : :liquid_rate_surface
+                isempty(indices) && continue
+                unit = if quantity == :resv
+                    :liquid_rate_reservoir
+                else
+                    startswith(suffix, "G") ? :gas_rate_surface : :liquid_rate_surface
+                end
                 direction = stream == :PRODUCTION ? -1 : 1
                 ref = [convert_between_unit_systems(output[key][j], unit;
                     from = reference["UNIT_SYSTEM"])*day for (_, j) in matched]
-                simulated = [max(0.0, direction*day*JutulDarcy.facility_phase_rate(model,
-                    states[i][:Facility][rate_key], index, quantity)) for (i, _) in matched]
+                simulated = map(matched) do (i, _)
+                    rates = states[i][:Facility][rate_key]
+                    rate = if rate_key == :WellReservoirVolumeRate
+                        rates[only(indices)]
+                    elseif quantity == :resv
+                        sum(rates[1, index] for index in indices)
+                    else
+                        JutulDarcy.facility_phase_rate(model, rates, only(indices), quantity)
+                    end
+                    return max(0.0, direction*day*rate)
+                end
                 peak = maximum(abs, ref)
                 discrepancy = abs.(ref .- simulated)
                 println("$name $key: peak reference = $(round(peak; sigdigits = 6)) m³/day, " *
@@ -70,11 +101,15 @@ function validate_facility_decks(root, paths)
         try
             case = setup_case_from_data_file(file; advanced_facility = true)
             run = simulate_reservoir(case; info_level = -1, error_on_incomplete = true)
+            states = run.result.states
+            step_count = length(case.dt)
+            length(states) == step_count || error("Completed only $(length(states)) of $step_count report steps.")
+            println("Completed $step_count/$step_count report steps.")
             ref = joinpath(dirname(file), "opm-simulation-reference", "flow", name*".SMSPEC")
             if isfile(ref)
-                compare_facility_summary(case, run.result.states, read_summary(ref; format = :structured))
+                compare_facility_summary(case, states, read_summary(ref; format = :structured))
             else
-                println("Completed $(length(run.result.states)) steps. This checkout has no reference summary.")
+                println("This checkout has no reference summary.")
             end
         catch err
             push!(failures, relative)
