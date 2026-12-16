@@ -191,6 +191,9 @@ module JutulDarcy
     # MRST inputs and test cases that use MRST input
     # and .DATA file simulation
     include("input_simulation/input_simulation.jl")
+    include("Aquifers/Aquifers.jl")
+    using .Aquifers: setup_aquifer
+    export setup_aquifer
     # Initialization by equilibriation
     include("init/init.jl")
     # Gradients, objective functions, etc

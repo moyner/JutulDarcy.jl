@@ -1,16 +1,13 @@
 function Jutul.prepare_step_storage(p::PrepareStepWellSolver, storage, model::MultiModel)
     Jutul.has_groups(model) || throw(ArgumentError("The fixed-reservoir well solve requires a separate reservoir solver block."))
-    submodels = Jutul.submodels_symbols(model)
-    targets = setdiff(submodels, (:Reservoir, ))
-    groups = Int[]
-    for (g, m) in zip(model.groups, submodels)
-        if m in targets
-            push!(groups, g)
-        end
-    end
-    unique!(groups)
-    reservoir_group = model.groups[findfirst(==(:Reservoir), submodels)]
-    reservoir_group in groups && throw(ArgumentError("The reservoir shares a solver block with the wells."))
+    submodels = collect(Jutul.submodels_symbols(model))
+    is_facility_model(key) = model[key].domain isa WellControllerDomain
+    is_well_model(key) = model_or_domain_is_well(model[key])
+    selected = map(key -> is_facility_model(key) || is_well_model(key), submodels)
+    targets = submodels[selected]
+    groups = unique(model.groups[selected])
+    any(in(groups), model.groups[.!selected]) &&
+        throw(ArgumentError("The fixed-reservoir well solve requires solver blocks containing only wells and their controls."))
     well_solver_storage = JutulStorage()
     primary = JutulStorage()
     for target in targets
