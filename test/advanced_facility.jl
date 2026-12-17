@@ -136,6 +136,121 @@ TSTEP
     @test all(s -> s[:Reservoir][:Saturations] == case.state0[:Reservoir][:Saturations], states)
 end
 
+@testset "Discrete group exceed actions" begin
+    data = deck_group_test_data("""
+WELSPECS
+P1 CHILD 6 1 1015 WATER /
+/
+GCONPROD
+PROD ORAT 300 60 2* WELL /
+CHILD FLD 300 60 2* WELL /
+/
+WCONPROD
+P1 OPEN ORAT 43.2 4* 100 /
+P2 OPEN ORAT 86.4 4* 100 /
+/
+TSTEP
+3*0.1 /
+GCONPROD
+PROD ORAT 300 /
+CHILD FLD 300 3* RATE /
+/
+TSTEP
+0.1 /
+WELOPEN
+P1 OPEN /
+/
+TSTEP
+0.1 /
+""")
+    make_case(interval) = setup_case_from_data_file(data; advanced_facility = true,
+        group_shutdown_interval = interval)
+    @test_throws ArgumentError make_case(:invalid)
+    case = make_case(:report)
+    model = case.model[:Facility]
+    p1, p2 = map(w -> findfirst(==(w), model.domain.well_symbols), (:P1, :P2))
+    states = simulate_facility(case; info_level = -1)
+    configs = [s[:Facility][:WellGroupConfiguration] for s in states]
+    oil(s, i) = -86400*s[:Facility][:SurfacePhaseRates][2, i]
+    # Both groups exceed WRAT. P1 has the higher ratio despite producing
+    # less water. The ancestor must let the child redistribute first.
+    @test only(keys(configs[1].group_shutdowns)) == :P1
+    event = configs[1].group_shutdowns[:P1]
+    @test event.group == :CHILD_PRODUCTION
+    @test event.quantity == :wrat
+    @test event.rate > event.limit ≈ 60/86400
+    @test event.time ≈ first(case.dt)
+    @test oil(states[1], p1) ≈ 43.2 rtol = 1e-3
+    @test all(s -> isapprox(oil(s, p2), 86.4; rtol = 1e-3), states)
+    for step in 2:4
+        @test configs[step].operating_controls[:P1] isa DisabledControl
+        @test configs[step].requested_controls[:P1] isa ProducerControl
+        @test states[step][:Facility][:WellPotential][p1] == 0
+        @test abs(oil(states[step], p1)) < 1e-4
+        @test configs[step].group_shutdowns[:P1] == event
+    end
+    @test isempty(configs[5].group_shutdowns)
+    @test oil(states[5], p1) ≈ 43.2 rtol = 1e-3
+    # A fresh simulation of the same case must see unmodified forces.
+    for interval in (:report, :ministep)
+        coupled = interval == :report ? case : make_case(interval)
+        # Reject a converged trial at a decision boundary. No shutdown
+        # should leak from that trial into the shorter retry.
+        rejected = Ref(false)
+        function cut_once(done, report, sim, dt, forces, max_iter, config)
+            if done && !rejected[]
+                rejected[] = true
+                report[:success] = false
+                return false, report
+            end
+            return done, report
+        end
+        run = simulate_reservoir(coupled; info_level = -1, error_on_incomplete = true,
+            initial_dt = first(case.dt), post_ministep_hook = cut_once)
+        results = run.result.states
+        @test rejected[]
+        steps = first(run.result.reports)[:ministeps]
+        @test !steps[1][:success] && steps[2][:success]
+        decision = first(results)[:Facility][:WellGroupConfiguration].group_shutdowns[:P1]
+        @test decision.time ≈ (interval == :report ? first(case.dt) : steps[2][:dt])
+        @test length(results) == 5
+        @test (oil(first(results), p1) > 1.0) == (interval == :report)
+        @test abs(oil(results[2], p1)) < 1e-4
+        @test oil(last(results), p1) ≈ 43.2 rtol = 1e-3
+    end
+
+    # Independent action overrides and FLD inheritance. Only the secondary
+    # liquid limit is discrete, even though the general action is WELL.
+    data = deck_group_test_data("""
+GCONPROD
+PROD ORAT 200 /
+CHILD FLD 150 100 1* 10 WELL 3* RATE /
+/
+WCONPROD
+P1 OPEN ORAT 86.4 4* 100 /
+P2 OPEN ORAT 43.2 4* 100 /
+/
+TSTEP
+3*0.1 /
+""")
+    case = setup_case_from_data_file(data; advanced_facility = true)
+    schedule = first(case.forces)[:Facility].facility_schedule
+    rule = only(schedule.shutdown_rules)
+    @test rule.quantity == :lrat
+    @test Set(l.quantity for l in schedule.limits[rule.group]) == Set([:orat, :wrat])
+    # The remaining producer also exceeds the limit. Verify successive
+    # closures with both producers sharing a well model and mask.
+    merged = JutulDarcy.merge_similar_wells(case)
+    states = simulate_facility(merged; info_level = -1)
+    for (i, state) in enumerate(states)
+        f = state[:Facility]
+        cfg = f[:WellGroupConfiguration]
+        @test length(cfg.group_shutdowns) == min(i, 2)
+        @test count(w -> cfg.operating_controls[w] isa DisabledControl, (:P1, :P2)) == i - 1
+        @test count(j -> oil(state, j) > 1, (p1, p2)) == 3 - i
+    end
+end
+
 @testset "BHP-limited well potentials and group allocation" begin
     data = deck_group_test_data("""
 GCONPROD

@@ -36,18 +36,22 @@ function deck_production_limits(record)
         throw(ArgumentError("Unsupported GCONPROD mode $mode for $group."))
     chosen = findfirst(==(mode), modes)
     limits = FacilityGroupLimit[]
+    shutdown = FacilityGroupLimit[]
     for (i, q) in enumerate(quantities)
         rate = record[i == 5 ? 14 : i + 2]
         action = 2 <= i <= 4 && !isempty(record[9 + i]) ? record[9 + i] : record[7]
         if chosen == i || (action in ("RATE", "WELL") && isfinite(rate))
             isfinite(rate) && rate >= 0 ||
                 throw(ArgumentError("GCONPROD $group $mode needs a finite nonnegative target."))
-            push!(limits, FacilityGroupLimit(q, rate))
+            # An explicitly selected target always remains a rate equation.
+            # Resolve inherited FLD targets against the current tree below.
+            discrete = action == "WELL" && chosen != i && q != :resv
+            push!(discrete ? shutdown : limits, FacilityGroupLimit(q, rate))
         end
     end
     basis = isnothing(chosen) ? :rate : quantities[chosen]
     guide = record[10] in ("OIL", "WAT", "GAS", "LIQ") && isfinite(record[9]) ? record[9] : 0.0
-    return (; limits, basis, responds = record[8] != "NO", guide)
+    return (; limits, basis, responds = record[8] != "NO", guide, shutdown, inherit = mode == "FLD")
 end
 
 function deck_injection_limits(record, group_position)
@@ -140,7 +144,9 @@ function deck_well_vfp_record(key, rec)
     return (injection = true, table = 0, lift = 0.0, limit = Inf, thp_control = false)
 end
 
-function parse_facility_schedules(model, data)
+function parse_facility_schedules(model, data; group_shutdown_interval = :report)
+    group_shutdown_interval in (:report, :ministep) ||
+        throw(ArgumentError("group_shutdown_interval must be :report or :ministep."))
     facility = model[:Facility]
     domain = facility.domain
     positions = Dict(s => i for (i, s) in enumerate(domain.group_symbols))
@@ -171,7 +177,8 @@ function parse_facility_schedules(model, data)
         return size(centers, 1) < 3 ? 0.0 : centers[3, 1]
     end
     out = FacilitySchedule[]
-    for step in schedule["STEPS"]
+    preferred = Dict(Symbol(name) => spec.preferred_phase for (name, spec) in schedule["WELSPECS"])
+    for (step_index, step) in enumerate(schedule["STEPS"])
         haskey(step, "VFPPROD") && merge!(prod_tables, step["VFPPROD"])
         haskey(step, "VFPINJ") && merge!(inj_tables, step["VFPINJ"])
         if haskey(step, "GUIDERAT")
@@ -193,6 +200,7 @@ function parse_facility_schedules(model, data)
         end
         for rec in get(step, "WELSPECS", [])
             membership[Symbol(rec[1])] = Symbol(rec[2])
+            preferred[Symbol(rec[1])] = rec[6]
         end
         for rec in get(step, "GEFAC", [])
             0 < rec[2] <= 1 || throw(ArgumentError("GEFAC for $(rec[1]) must be in (0, 1]."))
@@ -221,13 +229,21 @@ function parse_facility_schedules(model, data)
         for rec in get(step, "WGRUPCON", [])
             guides[Symbol(rec[1])] = rec
         end
+        open_wells = Set{Symbol}()
         for (key, records) in pairs(step)
             if key in ("WCONPROD", "WCONHIST", "WCONINJE", "WCONINJ", "WCONINJH")
                 for rec in records
                     well = Symbol(rec[1])
                     spec = deck_well_vfp_record(key, rec)
+                    rec[spec.injection ? 3 : 2] == "OPEN" && push!(open_wells, well)
                     streams[well] = spec.injection ? deck_injection_stream(rec[2]) : DECK_PRODUCTION
                     table_by_well[well] = spec
+                end
+            elseif key == "WELOPEN"
+                for rec in records
+                    if rec[2] == "OPEN" && all(==(-1), rec[3:7])
+                        push!(open_wells, Symbol(rec[1]))
+                    end
                 end
             elseif key == "WELTARG"
                 for rec in records
@@ -257,6 +273,7 @@ function parse_facility_schedules(model, data)
         group_guide = zeros(ng)
         basis = fill(:rate, ng)
         control_parent = zeros(Int, ng)
+        physical_parent = zeros(Int, ng)
         children = [Int[] for _ in 1:ng]
         efficiency = ones(ng)
         for (g, group_key) in enumerate(domain.group_symbols)
@@ -271,6 +288,7 @@ function parse_facility_schedules(model, data)
             end
             if name != :FIELD
                 parent = positions[deck_group_symbol(get(tree, name, :FIELD), stream)]
+                physical_parent[g] = parent
                 push!(children[parent], g)
                 if isnothing(entry) || entry.responds
                     control_parent[g] = parent
@@ -286,6 +304,22 @@ function parse_facility_schedules(model, data)
                 parent in visited && throw(ArgumentError("Cycle in GRUPTREE at $parent."))
                 push!(visited, parent)
                 parent = get(tree, parent, :FIELD)
+            end
+        end
+        shutdown = Tuple{Int, FacilityGroupLimit}[]
+        for (g, key) in enumerate(domain.group_symbols)
+            entry = get(production, key, nothing)
+            isnothing(entry) && continue
+            parent = physical_parent[g]
+            while parent != 0 && basis[parent] == :rate
+                parent = physical_parent[parent]
+            end
+            for limit in entry.shutdown
+                if entry.inherit && parent != 0 && basis[parent] == limit.quantity
+                    push!(group_limits[g], limit)
+                else
+                    push!(shutdown, (g, limit))
+                end
             end
         end
         members = [Int[] for _ in 1:ng]
@@ -336,9 +370,15 @@ function parse_facility_schedules(model, data)
                 vfp[w] = WellVFP(table, lift, depth[w], dp, scale, limit)
             end
         end
+        rules = group_shutdown_rules(shutdown, members, children, physical_parent)
+        preferred_rate = map(domain.well_symbols) do name
+            phase = preferred[name]
+            phase == "GAS" ? :grat : phase in ("WAT", "WATER") ? :wrat : :orat
+        end
         push!(out, FacilitySchedule(members, children, efficiency, well_group_efficiency,
             control_parent, group_limits, group_guide,
-            well_group, well_basis, well_guide, well_guide_scale, vfp, guide_formula))
+            well_group, well_basis, well_guide, well_guide_scale, vfp, guide_formula,
+            rules, preferred_rate, open_wells, step_index, group_shutdown_interval))
     end
     facility_schedule_stencils!(domain, out)
     return out

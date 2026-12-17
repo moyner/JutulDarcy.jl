@@ -33,6 +33,7 @@ function Jutul.prepare_step!(wsol_storage, wsol::PrepareStepWellSolver, storage,
         iteration = 0,
         relaxation = 1.0
     )
+    forces = apply_group_shutdowns(wsol_storage, storage, model, forces)
     if iteration == 1
         update_well_potentials!(wsol_storage, storage, model, dt, forces, config, executor)
     end
@@ -154,6 +155,10 @@ function potential_basis(facility, state, i, well)
     return nothing
 end
 
+function potential_control(cfg, well)
+    return haskey(cfg.group_shutdowns, well) ? DisabledControl() : cfg.requested_controls[well]
+end
+
 function update_well_potentials!(wsol, storage, model, dt, forces, config, executor)
     selected = Tuple{Symbol, Int, Symbol}[]
     vfp_starts = Dict{Tuple{Symbol, Int}, NamedTuple{(:bhp, :flow), Tuple{Float64, Float64}}}()
@@ -165,7 +170,7 @@ function update_well_potentials!(wsol, storage, model, dt, forces, config, execu
         haskey(state, :WellPotential) || continue
         for (i, well) in enumerate(facility.domain.well_symbols)
             cfg = state.WellGroupConfiguration
-            ctrl = cfg.requested_controls[well]
+            ctrl = potential_control(cfg, well)
             if !(ctrl isa ProducerControl) || isnothing(cfg.schedule) || cfg.schedule.well_group[i] == 0
                 delete!(cfg.guide_samples, well)
             end
@@ -201,7 +206,7 @@ function update_well_potentials!(wsol, storage, model, dt, forces, config, execu
             saved[key] = copy(cfg.operating_controls)
             cfg.solving_potentials = true
             for (i, well) in enumerate(facility.domain.well_symbols)
-                ctrl = cfg.requested_controls[well]
+                ctrl = potential_control(cfg, well)
                 if ctrl isa DisabledControl
                     cfg.operating_controls[well] = ctrl
                     continue
@@ -448,6 +453,7 @@ function simulate_facility(case::JutulCase; well_iterations = 60, kwarg...)
         Jutul.recorder_start_step!(recorder, dt, :local)
         time = Jutul.recorder_current_time(recorder, :global) + dt
         Jutul.update_before_step!(sim, dt, force; time, recorder)
+        force = apply_group_shutdowns(wsol, storage, model, force)
         update_well_potentials!(wsol, storage, model, dt, force, config, executor)
         update_facility_voidage!(wsol, storage, model)
         seed_group_multipliers!(wsol, storage, model)

@@ -31,6 +31,18 @@ function Jutul.update_before_step_multimodel_backend!(
     cfg = storage.state.WellGroupConfiguration
     if model.domain.advanced
         schedule = forces.facility_schedule
+        # Separate operational decisions from adaptive timestep cuts.
+        report_dt = recorder.recorder.dt
+        elapsed = Jutul.recorder_current_time(recorder, :local) + dt
+        cfg.check_group_shutdown = !isnothing(schedule) && !isempty(schedule.shutdown_rules) &&
+            (schedule.shutdown_interval == :ministep || elapsed >= report_dt - 8eps(report_dt))
+        if !isnothing(schedule) && (isnothing(cfg.schedule) || cfg.schedule.step != schedule.step)
+            # An explicit OPEN is an event. It must not undo a later
+            # shutdown when a deck record spans multiple solver steps.
+            for well in schedule.open_wells
+                delete!(cfg.group_shutdowns, well)
+            end
+        end
         if cfg.schedule !== schedule
             cfg.group_control_scale = Float64[]
             cfg.well_allocation_guides = Float64[]
@@ -55,6 +67,17 @@ function Jutul.update_before_step_multimodel_backend!(
         rmodel = model_g[:Reservoir]
         rstate = storage_g.Reservoir.state
         newctrl, changed = realize_control_for_reservoir(rstate, forces.control[key], rmodel, dt)
+        if haskey(cfg.group_shutdowns, key)
+            if !(op_ctrls[key] isa DisabledControl)
+                # Re-seed allocation with the remaining producers.
+                empty!(cfg.group_control_scale)
+            end
+            req_ctrls[key] = newctrl
+            op_ctrls[key] = DisabledControl()
+            pos = get_well_position(model.domain, key)
+            q_t[pos] = valid_surface_rate_for_control(q_t[pos], op_ctrls[key])
+            continue
+        end
         oldctrl = req_ctrls[key]
         is_new_step = cfg.step_index != current_step
         disabled = DisabledControl()

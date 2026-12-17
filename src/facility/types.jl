@@ -1060,6 +1060,15 @@ struct GuideRateSample
     rate::Float64
 end
 
+"""Accepted group exceed event. The well is shut from the next timestep."""
+struct GroupWellShutdown
+    group::Symbol
+    quantity::Symbol
+    rate::Float64
+    limit::Float64
+    time::Float64
+end
+
 mutable struct WellGroupConfiguration{T, O, L}
     const operating_controls::T # Currently operating control
     const requested_controls::O # The requested control (which may be different if limits are hit)
@@ -1071,11 +1080,15 @@ mutable struct WellGroupConfiguration{T, O, L}
     group_control_scale::Vector{Float64}
     well_allocation_guides::Vector{Float64}
     guide_samples::Dict{Symbol, GuideRateSample}
+    group_shutdowns::Dict{Symbol, GroupWellShutdown}
+    check_group_shutdown::Bool
     function WellGroupConfiguration(; operating, limits, requested = operating, step = 0,
             schedule = nothing, group_control_scale = Float64[], well_allocation_guides = Float64[],
-            guide_samples = Dict{Symbol, GuideRateSample}())
+            guide_samples = Dict{Symbol, GuideRateSample}(),
+            group_shutdowns = Dict{Symbol, GroupWellShutdown}(), check_group_shutdown = false)
         new{typeof(operating), typeof(requested), typeof(limits)}(
-            operating, requested, limits, step, schedule, false, false, group_control_scale, well_allocation_guides, guide_samples)
+            operating, requested, limits, step, schedule, false, false, group_control_scale,
+            well_allocation_guides, guide_samples, group_shutdowns, check_group_shutdown)
     end
 end
 
@@ -1110,7 +1123,9 @@ function Base.copy(c::WellGroupConfiguration)
         schedule = c.schedule,
         group_control_scale = copy(c.group_control_scale),
         well_allocation_guides = copy(c.well_allocation_guides),
-        guide_samples = copy(c.guide_samples)
+        guide_samples = copy(c.guide_samples),
+        group_shutdowns = copy(c.group_shutdowns),
+        check_group_shutdown = c.check_group_shutdown
     )
 end
 
@@ -1135,6 +1150,8 @@ function Jutul.update_values!(old::WellGroupConfiguration, new::WellGroupConfigu
     old.group_control_scale = copy(new.group_control_scale)
     old.well_allocation_guides = copy(new.well_allocation_guides)
     old.guide_samples = copy(new.guide_samples)
+    old.group_shutdowns = copy(new.group_shutdowns)
+    old.check_group_shutdown = new.check_group_shutdown
     return old
 end
 

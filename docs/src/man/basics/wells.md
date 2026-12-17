@@ -136,8 +136,37 @@ when reinjection capacity runs out. The model does not open dedicated
 gas producers to guarantee a minimum sale. For `VREP`, the make-up
 volume is refreshed between iterations after subtracting injection by
 the other streams. Reservoir-volume conversion uses the first connection's
-PVT conditions. The `WELL` production exceed action uses a continuous
-group cap and leaves the well selection unchanged.
+PVT conditions.
+
+#### Discrete group shutdowns
+
+In the advanced facility, `GCONPROD` keeps the selected rate under implicit
+control. A group on `FLD` inherits the nearest ancestor's selected rate.
+For other surface limits, `RATE` constrains the current solve and `WELL`
+checks the accepted group rate at the end of the interval. The individual
+water, gas and liquid actions override the general action.
+
+If a limit is exceeded, the facility selects the producing descendant with
+the largest ratio of offending rate to preferred phase rate from `WELSPECS`.
+For example, a gas limit on oil producers selects the highest gas/oil
+ratio. A producer with no preferred output ranks first. Ties favor the
+larger offending rate, then well name. Child groups act first. If a child
+shuts a well, its ancestors wait for the next decision before reassessing
+the redistributed flow.
+
+The just-completed report retains its flowing rates. The next interval
+disables both the surface control and the well's perforations. A whole-well
+`WELOPEN OPEN` or a new open well control can restore the well. Inspect
+`state[:Facility][:WellGroupConfiguration].group_shutdowns` for decisions
+still in effect, including their time, group, rate and limit in SI units.
+
+By default, `group_shutdown_interval = :report` checks at each scheduled
+report boundary so adaptive timestep cuts do not add operational decisions.
+Set `group_shutdown_interval = :ministep` in `setup_case_from_data_file`
+to check every accepted solver step. In that mode the time grid can
+change both the shutdown time and how many wells close. Rejected trial
+steps never select a well. The fixed-reservoir solver uses one solve per
+report and therefore gives both options the same decision times.
 
 ```@docs
 simulate_facility

@@ -20,6 +20,13 @@ function FacilityGroupLimit(quantity, value; source = 0, source_factor = 0.0, ot
     return FacilityGroupLimit(quantity, value, source, source_factor, other_injection)
 end
 
+struct GroupShutdownRule
+    group::Int
+    quantity::Symbol
+    limit::Float64
+    wells::Vector{Int}
+end
+
 struct FacilitySchedule <: AbstractFacilitySchedule
     members::Vector{Vector{Int}}
     children::Vector{Vector{Int}}
@@ -36,6 +43,11 @@ struct FacilitySchedule <: AbstractFacilitySchedule
     well_guide_scale::Vector{Float64}
     vfp::Vector{Union{Nothing, WellVFP}}
     guide_formula::Union{Nothing, FacilityGuideRate}
+    shutdown_rules::Vector{GroupShutdownRule}
+    preferred_rate::Vector{Symbol}
+    open_wells::Set{Symbol}
+    step::Int
+    shutdown_interval::Symbol
 end
 
 facility_max(a, b) = value(a) >= value(b) ? a : b

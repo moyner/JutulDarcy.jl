@@ -45,8 +45,8 @@ facility output has surface component, surface phase and reservoir-volume
 rates for each production and injection group. Their indices follow
 `case.model[:Facility].domain.group_symbols`. Use [`simulate_facility`](@ref)
 to exercise these controls with the reservoir state held fixed.
-The advanced facility enforces a `WELL` exceed action as a continuous group
-rate cap.
+For a secondary surface limit with a `WELL` exceed action, the advanced
+facility shuts the worst offending producer from the following interval.
 
 The default facility handles flat surface-rate `GCONPROD` and `GCONINJE`
 allocation groups with individual well limits and `GRUPTREE` ancestor lookup.
@@ -115,6 +115,8 @@ is [`setup_case_from_data_file`](@ref).
   model. The `POLYMER` keyword activates polymer independently.
 - `advanced_facility = false` selects the coupled facility equations when set
   to `true`. Enable it for nested allocation or VFP controls.
+- `group_shutdown_interval = :report` checks discrete group limits at the
+  end of each report step. Use `:ministep` for every accepted solver step.
 - `cell_nz = 1` sets the number of depth samples per cell for `EQUIL`
   initialization. Use `1` or `missing` for one sample at the cell depth, or an
   integer greater than one to average over several depths.
@@ -135,6 +137,7 @@ function setup_case_from_parsed_data(datafile;
         process_pinch = true,
         include_tracers = true,
         advanced_facility::Bool = false,
+        group_shutdown_interval::Symbol = :report,
         cell_nz = 1,
         kwarg...
     )
@@ -375,7 +378,8 @@ function setup_case_from_parsed_data(datafile;
     t_forces = @elapsed if skip_forces
         forces = setup_reservoir_forces(model)
     else
-        forces = parse_forces(model, datafile, sys, wells, controls, limits, cstep, dt, well_forces)
+        forces = parse_forces(model, datafile, sys, wells, controls, limits, cstep, dt, well_forces;
+            group_shutdown_interval)
     end
     msg("Complete in $(round(t_forces, sigdigits = 3)) seconds.")
     msg("Setting up initial state.")
@@ -842,7 +846,8 @@ function handle_wells_without_active_perforations!(bad_wells, completions, contr
     end
 end
 
-function parse_forces(model, datafile, sys, wells, controls, limits, cstep, dt, well_forces)
+function parse_forces(model, datafile, sys, wells, controls, limits, cstep, dt, well_forces;
+        group_shutdown_interval = :report)
     bc, sources = Aquifers.parse_aquifer_bc(model, datafile, sys)
     aquifer_forces = Aquifers.deck_aquifer_forces(model, datafile, length(controls))
     if length(wells) == 0
@@ -853,7 +858,7 @@ function parse_forces(model, datafile, sys, wells, controls, limits, cstep, dt, 
     end
     forces = []
     schedules = haskey(model.models, :Facility) && model[:Facility].domain.advanced ?
-        parse_facility_schedules(model, datafile) : nothing
+        parse_facility_schedules(model, datafile; group_shutdown_interval) : nothing
     @assert length(controls) == length(limits) == length(well_forces)
     i = 0
     for (ctrl, lim, wforce) in zip(controls, limits, well_forces)
