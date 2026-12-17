@@ -6,9 +6,29 @@ import Jutul: first_lower, interval_weight, linear_interp
     return (w, ix)
 end
 
-@inline function interp_pvt(pvto, p, v, F_tab = pvt.shrinkage; cap = false)
+# Viscosity and shrinkage are strictly positive. Outside the table a
+# falling linear extrapolation can cross zero, particularly for a gas
+# injector beyond the last saturated oil row. Continue the reciprocal
+# along its tangent instead. For endpoint y and linear increment d < 0,
+# y/(1 - d/y) has the same value and first derivative at the endpoint.
+@inline function pvt_extrapolate(y, d)
+    return value(d) < 0 ? y/(one(d) - d/y) : y + d
+end
+
+@inline function pvt_line(x, y, point)
+    length(x) == 1 && return only(y) + zero(point)
+    if value(point) < first(x)
+        slope = (y[2] - y[1])/(x[2] - x[1])
+        return pvt_extrapolate(first(y), slope*(point - first(x)))
+    elseif value(point) > last(x)
+        slope = (y[end] - y[end-1])/(x[end] - x[end-1])
+        return pvt_extrapolate(last(y), slope*(point - last(x)))
+    end
+    return linear_interp(x, y, point)
+end
+
+@inline function interp_pvt(pvto, p, v, F_tab = pvto.shrinkage; cap = false)
     P, R, SP, pos = pvt_table_vectors(pvto)
-    pos = pvto.pos
     if cap
         v_max = linear_interp(SP, R, p)
         v = min(v_max, v)
@@ -33,8 +53,12 @@ end
     F_u = @inbounds view(F_tab, upper)
     F_l = @inbounds view(F_tab, lower)
 
-    f_l = linear_interp(P_l, F_l, p_l)
-    f_u = linear_interp(P_u, F_u, p_u)
-
+    f_l = pvt_line(P_l, F_l, p_l)
+    f_u = pvt_line(P_u, F_u, p_u)
+    if value(w) < 0
+        return pvt_extrapolate(f_l, w*(f_u - f_l))
+    elseif value(w) > 1
+        return pvt_extrapolate(f_u, (w - one(w))*(f_u - f_l))
+    end
     return f_l*(one(w)-w) + w*f_u
 end

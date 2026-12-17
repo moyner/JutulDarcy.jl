@@ -122,6 +122,10 @@ end
     include("tracers_multisegment.jl")
 end
 
+@testitem "Positive black-oil extrapolation" tags = [:ci_flow, :blackoil] begin
+    include("pvt_extrapolation.jl")
+end
+
 @testitem "Standard simulation output" tags = [:ci_thermal_input, :thermal, :blackoil, :input, :output] begin
     include("standard_output.jl")
 end

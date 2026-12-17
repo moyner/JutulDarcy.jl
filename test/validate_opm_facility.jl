@@ -4,6 +4,7 @@
 # Append --compare for informational OPM rate differences.
 # Append --nested-vfp to run the nested MODEL02 cases.
 # Append --extended to allow shorter timesteps and more nonlinear iterations.
+# Append --check-pvt to retain and check fluid properties at each saved report.
 # Append --actionx to exercise conditional facility schedules.
 # Append --all-groups to run every GRUPCNTL deck in the checkout.
 # Append --gconprod-steps to replay the four GCONPROD decks at OPM summary times.
@@ -121,7 +122,33 @@ function reference_step_case(case, reference)
         parameters = case.parameters, input_data = case.input_data, start_date = case.start_date)
 end
 
-function validate_facility_decks(root, paths; compare = false, reference_steps = false, extended = false)
+const FACILITY_PVT_OUTPUTS = (:ShrinkageFactors, :PhaseViscosities, :PhaseMassDensities)
+
+# A well can satisfy its control with invalid extrapolated properties, even
+# for phases currently absent from the well. Inspect all retained phases.
+function check_facility_pvt(case, states)
+    valid = true
+    for key in FACILITY_PVT_OUTPUTS
+        lowest = Inf
+        for (name, model) in pairs(case.model.models)
+            haskey(model.secondary_variables, key) || continue
+            for (report, state) in enumerate(states)
+                data = state[name][key]
+                bad = findfirst(v -> !(isfinite(v) && v > 0), data)
+                if !isnothing(bad)
+                    println("Report $report $name $key at $bad has invalid value $(data[bad]).")
+                    valid = false
+                end
+                lowest = min(lowest, minimum(data))
+            end
+        end
+        lowest == Inf || println("Minimum $key over saved reports in SI units is $lowest.")
+    end
+    return valid
+end
+
+function validate_facility_decks(root, paths; compare = false, reference_steps = false, extended = false,
+        check_pvt = false)
     failures = String[]
     for relative in paths
         file = joinpath(root, relative*".DATA")
@@ -132,6 +159,11 @@ function validate_facility_decks(root, paths; compare = false, reference_steps =
             ref = joinpath(dirname(file), "opm-simulation-reference", "flow", name*".SMSPEC")
             case = setup_case_from_data_file(file; advanced_facility = true,
                 group_shutdown_interval = reference_steps ? :ministep : :report)
+            if check_pvt
+                for model in values(case.model.models), key in FACILITY_PVT_OUTPUTS
+                    haskey(model.secondary_variables, key) && union!(model.output_variables, (key,))
+                end
+            end
             options = (;)
             if extended
                 options = (min_timestep = 0.0, max_nonlinear_iterations = 30,
@@ -166,7 +198,8 @@ function validate_facility_decks(root, paths; compare = false, reference_steps =
                 end
             end
             audit = validate_facility_constraints(case, run)
-            audit.valid || push!(failures, relative)
+            valid_pvt = !check_pvt || check_facility_pvt(case, states)
+            audit.valid && valid_pvt || push!(failures, relative)
             if compare && isfile(ref)
                 try
                     compare_facility_summary(case, states, read_summary(ref; format = :structured))
@@ -191,22 +224,23 @@ if abspath(PROGRAM_FILE) == abspath(@__FILE__)
     isempty(ARGS) && error("Pass the root of a local opm-tests checkout.")
     compare = "--compare" in ARGS
     extended = "--extended" in ARGS
-    selected = filter(s -> s ∉ ("--compare", "--extended"), ARGS[2:end])
+    check_pvt = "--check-pvt" in ARGS
+    selected = filter(s -> s ∉ ("--compare", "--extended", "--check-pvt"), ARGS[2:end])
     nested = "--nested-vfp" in selected
     if "--gconprod-steps" in selected
         cases = filter(startswith("gconprod/"), FACILITY_REFERENCE_CASES)
-        validate_facility_decks(first(ARGS), cases; compare, extended, reference_steps = true)
+        validate_facility_decks(first(ARGS), cases; compare, extended, check_pvt, reference_steps = true)
     elseif "--actionx" in selected
-        validate_facility_decks(first(ARGS), FACILITY_ACTION_CASES; compare, extended)
+        validate_facility_decks(first(ARGS), FACILITY_ACTION_CASES; compare, extended, check_pvt)
     elseif "--all-groups" in selected
         directory = joinpath(first(ARGS), "grupcntl")
         cases = [joinpath("grupcntl", first(splitext(f))) for f in readdir(directory)
             if startswith(f, "GRUPCNTL-") && endswith(f, ".DATA")]
         isempty(cases) && error("No GRUPCNTL decks found in $directory.")
-        validate_facility_decks(first(ARGS), cases; compare, extended)
+        validate_facility_decks(first(ARGS), cases; compare, extended, check_pvt)
     else
         paths = filter(!=("--nested-vfp"), selected)
         cases = nested ? NESTED_VFP_REFERENCE_CASES : FACILITY_REFERENCE_CASES
-        validate_facility_decks(first(ARGS), isempty(paths) ? cases : paths; compare, extended)
+        validate_facility_decks(first(ARGS), isempty(paths) ? cases : paths; compare, extended, check_pvt)
     end
 end
