@@ -126,6 +126,38 @@ end
     @test oil(:SOUTH_PRODUCTION, 3) ≈ 3300 atol = 0.05
 end
 
+@testset "Gas sales and curtailment in $(coupled ? "coupled" : "fixed") mode" for coupled in (false, true)
+    case = nested_facility_case(:sales)
+    # Net sales are a difference of larger throughputs. Resolve the gas
+    # streams more tightly than the absolute sales and injection checks.
+    states = if coupled
+        simulate_reservoir(case; info_level = -1, error_on_incomplete = true,
+            nonlinear_tolerance = 1e-6).result.states
+    else
+        simulate_facility(case; info_level = -1, nonlinear_tolerance = 1e-6,
+            well_acceptance_factor = 1.0)
+    end
+    @test length(states) == 3
+    for (step, state) in enumerate(states)
+        @test !state[:Facility][:WellGroupConfiguration].freeze_group_scale
+        nested_verify_group_balances(case, state, :sales, step)
+        nested_verify_vfp(case, state, :sales, step)
+        produced = -nested_group_rate(case, state, :FIELD_PRODUCTION; phase = 3)
+        injected = nested_group_rate(case, state, :FIELD_GAS; phase = 3)
+        oil = -nested_group_rate(case, state, :FIELD_PRODUCTION; phase = 2)
+        fuel = step == 1 ? 50000 - 20000 : 0.1produced
+        sales = produced - injected - fuel
+        if step < 3
+            @test oil ≈ 7800 atol = 0.1
+            @test sales ≈ 150000 atol = 10
+        else
+            @test injected ≈ 40000 atol = 1
+            @test sales ≈ 200000 atol = 10
+            @test oil < 7800
+        end
+    end
+end
+
 @testset "Nested lift and THP changes, shut-in and reopening" begin
     case = nested_facility_case(:lift)
     states = simulate_facility(case; info_level = -1)

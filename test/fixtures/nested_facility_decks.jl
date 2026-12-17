@@ -106,7 +106,8 @@ end
 
 Write a complete metric deck for an 18-well facility. Use `:allocation` for
 changing group limits and routing, `:lift` for tubing pressure and lift changes,
-or `:reinjection` for cross-group gas reinjection and water voidage replacement.
+`:sales` for fuel and net sales constraints, or `:reinjection` for cross-group
+gas reinjection and water voidage replacement.
 The tables use representative well depths, flow ranges and multiphase pressure
 losses so the decks can also run without an external reference checkout.
 """
@@ -283,6 +284,34 @@ P1 -4 0.92 /
 /
 WELTARG
 P1 THP 47 /
+/
+TSTEP
+0.4 /
+""")
+    elseif scenario == :sales
+        println(io, """
+GCONPROD
+FIELD ORAT 7800 /
+/
+GCONINJE
+FIELD GAS REIN 2* 1.0 /
+RETURN WATER RATE 4400 /
+/
+GCONSUMP
+FIELD 50000 20000 /
+/
+GCONSALE
+FIELD 150000 200000 50000 RATE /
+/
+TSTEP
+0.4 /
+GCONSUMP
+FIELD -0.10 /
+/
+TSTEP
+0.4 /
+GCONINJE
+FIELD GAS REIN 40000 1* 1.0 /
 /
 TSTEP
 0.4 /

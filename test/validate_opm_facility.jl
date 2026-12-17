@@ -1,6 +1,7 @@
 # Run with a local opm-tests checkout:
 # julia --project test/validate_opm_facility.jl /path/to/opm-tests
 # Append --nested-vfp to run the nested MODEL02 cases with a VFP residual check.
+# Append --all-groups to run every GRUPCNTL deck in the checkout.
 # To select other cases, append paths relative to the checkout without ".DATA".
 using GeoEnergyIO, JutulDarcy
 using Statistics
@@ -26,7 +27,7 @@ const FACILITY_REFERENCE_CASES = [
     "vfp/WVFPDP-01",
     "vfp/WVFPDP-02"
 ]
-const NESTED_VFP_REFERENCE_CASES = ["grupcntl/GRUPCNTL-$id" for id in ("13", "15", "16", "17", "18", "29", "31", "32")]
+const NESTED_VFP_REFERENCE_CASES = ["grupcntl/GRUPCNTL-$id" for id in (13, 15:26..., 29, 31:36...)]
 const FACILITY_SUMMARY_RATES = (
     ("OPR", :orat, :PRODUCTION),
     ("WPR", :wrat, :PRODUCTION),
@@ -135,6 +136,40 @@ function verify_vfp_reports(case, states)
     return nothing
 end
 
+function verify_final_gas_sales(case, states)
+    # Reconstruct the final sales balance directly from the deck, separately
+    # from the solver's allocation equations and schedule translation.
+    sales = Dict{String, Any}()
+    consumption = Dict{String, Any}()
+    for step in case.input_data["SCHEDULE"]["STEPS"]
+        for rec in get(step, "GCONSALE", ())
+            sales[rec[1]] = rec
+        end
+        for rec in get(step, "GCONSUMP", ())
+            consumption[rec[1]] = rec[2:3]
+        end
+    end
+    model = case.model[:Facility]
+    rates = last(states)[:Facility][:GroupSurfacePhaseRates]
+    function gas(group, stream)
+        index = findfirst(==(Symbol(group, "_", stream)), model.domain.group_symbols)
+        return JutulDarcy.facility_phase_rate(model, rates, index, :grat)
+    end
+    for (group, (_, target, upper, lower, action)) in sales
+        target < 0 && continue
+        produced = -gas(group, :PRODUCTION)
+        injected = gas(group, :GAS)
+        fuel, imports = get(consumption, group, (0.0, 0.0))
+        fuel < 0 && (fuel = -fuel*produced)
+        available = produced + imports - fuel
+        net = available - injected
+        tol = max(1.0/86400, 1e-3*target)
+        println("$group final gas sales $(round(net*86400; digits = 2)) sm³/day, target $(target*86400).")
+        action == "RATE" && net > upper + tol && error("Gas sales exceed the RATE cap.")
+        net + tol >= min(target, available) || error("Excess gas reinjection under sales control.")
+    end
+end
+
 function validate_facility_decks(root, paths; verify_vfp = false)
     failures = String[]
     for relative in paths
@@ -149,6 +184,7 @@ function validate_facility_decks(root, paths; verify_vfp = false)
             step_count = length(case.dt)
             length(states) == step_count || error("Completed only $(length(states)) of $step_count report steps.")
             println("Completed $step_count/$step_count report steps.")
+            verify_final_gas_sales(case, states)
             verify_vfp && verify_vfp_reports(case, states)
             ref = joinpath(dirname(file), "opm-simulation-reference", "flow", name*".SMSPEC")
             if isfile(ref)
@@ -171,7 +207,15 @@ if abspath(PROGRAM_FILE) == abspath(@__FILE__)
     isempty(ARGS) && error("Pass the root of a local opm-tests checkout.")
     selected = ARGS[2:end]
     nested = "--nested-vfp" in selected
-    paths = filter(!=("--nested-vfp"), selected)
-    cases = nested ? NESTED_VFP_REFERENCE_CASES : FACILITY_REFERENCE_CASES
-    validate_facility_decks(first(ARGS), isempty(paths) ? cases : paths; verify_vfp = nested)
+    if "--all-groups" in selected
+        directory = joinpath(first(ARGS), "grupcntl")
+        cases = [joinpath("grupcntl", first(splitext(f))) for f in readdir(directory)
+            if startswith(f, "GRUPCNTL-") && endswith(f, ".DATA")]
+        isempty(cases) && error("No GRUPCNTL decks found in $directory.")
+        validate_facility_decks(first(ARGS), cases)
+    else
+        paths = filter(!=("--nested-vfp"), selected)
+        cases = nested ? NESTED_VFP_REFERENCE_CASES : FACILITY_REFERENCE_CASES
+        validate_facility_decks(first(ARGS), isempty(paths) ? cases : paths; verify_vfp = nested)
+    end
 end

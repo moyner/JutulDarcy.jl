@@ -87,6 +87,63 @@ GroupSurfaceGasRateTarget
 GroupSurfaceWaterRateTarget
 ```
 
+### Advanced facility for DATA files
+
+Enable the advanced facility when setting up a deck with nested group
+constraints, gas reinjection, voidage replacement or VFP tables. Run the
+same schedule against a fixed reservoir to isolate the well and facility
+equations, or couple it to reservoir flow.
+
+```julia
+case = setup_case_from_data_file("FIELD.DATA"; advanced_facility = true)
+states = simulate_facility(case)
+facility = last(states)[:Facility]
+groups = case.model[:Facility].domain.group_symbols
+g = findfirst(==(:FIELD_PRODUCTION), groups)
+component_rates = facility[:GroupSurfaceComponentRates][:, g]  # kg/s
+reservoir_rate = facility[:GroupReservoirRates][1, g]          # m³/s
+result = simulate_reservoir(case)
+```
+
+Each group has a production stream and separate water, oil and gas
+injection streams. Surface phase rates follow the fluid system phase
+ordering. Production is negative and injection is positive. Well rates
+describe flowing conditions. A group counts direct well rates weighted
+by `WEFAC` and child rates weighted by each child's `GEFAC`. The full
+product of efficiencies along the path to `FIELD` determines the effective
+rate exchanged with the reservoir.
+
+The well presolver evaluates `WellPotential` at the BHP limit at the start
+of a timestep. This physical capacity is distinct from the allocation
+weight. For example, a `GUIDERAT` formula can penalize high gas-oil ratios
+and damp changes between guide updates. An active group allocates rates
+in proportion to the guides of its participating wells. Individual well
+limits and tighter subgroup limits can restrict those shares.
+
+The primary variables include well tubing head pressure and group rates
+and multipliers. The VFP pressure constraint uses the forward table at
+the prescribed THP. At zero flow a well with a table reports zero THP.
+The `REIN` target follows current production in the Newton system.
+For limits that depend on another stream, a failed fixed-reservoir
+solve gets one retry from the saved well state. The retry holds the
+residual scaling fixed during differentiation and retains the derivatives
+of the rate balance. Both attempts use the same tolerances and the same
+`well_iterations` budget per attempt.
+
+`GCONSALE` uses surplus gas after local fuel, imports and sales for
+reinjection. The `RATE` action limits net exports by curtailing production
+when reinjection capacity runs out. The model does not open dedicated
+gas producers to guarantee a minimum sale. For `VREP`, the make-up
+volume is refreshed between iterations after subtracting injection by
+the other streams. Reservoir-volume conversion uses the first connection's
+PVT conditions. The `WELL` production exceed action uses a continuous
+group cap and leaves the well selection unchanged.
+
+```@docs
+simulate_facility
+JutulDarcy.WellPotential
+```
+
 ### Implementation of well controls
 
 ```@docs
