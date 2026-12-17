@@ -16,6 +16,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       JUTULDARCY_TEST_GROUP: ${{ matrix.group }}
+      JUTULDARCY_UNISIM_IH: download
     strategy:
       fail-fast: false
       matrix:

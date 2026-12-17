@@ -81,6 +81,10 @@ end
     include("facility_networks.jl")
 end
 
+@testitem "UNISIM-I-H facility integration" tags = [:ci_well_controls, :wells, :groups, :unisim] begin
+    include("unisim_ih.jl")
+end
+
 @testitem "Well limits" tags = [:ci_well_controls, :wells, :controls] begin
     include("well_limits.jl")
 end
