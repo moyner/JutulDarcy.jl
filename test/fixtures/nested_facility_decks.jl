@@ -107,7 +107,8 @@ end
 Write a complete metric deck for an 18-well facility. Use `:allocation` for
 changing group limits and routing, `:lift` for tubing pressure and lift changes,
 `:sales` for fuel and net sales constraints, or `:reinjection` for cross-group
-gas reinjection and water voidage replacement.
+gas reinjection and water voidage replacement. Alternatively pass the
+schedule text to follow the well controls.
 The tables use representative well depths, flow ranges and multiphase pressure
 losses so the decks can also run without an external reference checkout.
 """
@@ -208,7 +209,9 @@ G2 GAS OPEN GRUP 900000 1* 430 338 2 /
 G3 GAS OPEN GRUP 850000 1* 420 328 2 /
 /
 """)
-    if scenario == :allocation
+    if scenario isa AbstractString
+        println(io, scenario)
+    elseif scenario == :allocation
         println(io, """
 GCONPROD
 FIELD ORAT 8400 /

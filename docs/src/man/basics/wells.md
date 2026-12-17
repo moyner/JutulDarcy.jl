@@ -199,7 +199,10 @@ Supported commands include `WCONPROD`, `WCONINJE`, `WCONHIST`, `WCONINJH`,
 changes to existing wells via `WELSPECS`. The usual restrictions of each schedule keyword still apply. Simple `UDQ`
 records can assign constants and define scalar or per-well values with
 arithmetic, parentheses and `SORTA` or `SORTD` well rankings. A target
-derived from a quantity is sampled when the action fires. General UDQ
+derived from a quantity is sampled when the action fires. Wildcards match the
+entire well name. For example, `P?` matches `P1` and excludes both `P10`
+and `AP1`. In numeric fields a UDQ is evaluated in deck units before unit
+conversion. Names such as `GULF` remain literal in group and source fields. General UDQ
 programs, grid changes, new wells, new completions and solver timestep
 commands inside actions are unsupported.
 
@@ -209,6 +212,16 @@ To investigate a convergence failure, run the same cases with
 test run, allows 30 nonlinear iterations and allows 50 well iterations
 on each of the first two outer iterations. The ordinary simulation
 defaults are unchanged.
+
+Add `--check-pvt` to retain and check shrinkage factors, viscosities
+and phase densities for the reservoir and wells at every saved report.
+This increases memory use. A control can be satisfied far beyond the
+pressure range of the input tables. For `PVTO` and `PVTG`, extrapolation
+on either axis uses the tangent of the reciprocal for decreasing
+properties. This preserves positivity and the boundary slope. Increasing
+properties retain linear extrapolation. The rule applies to all users of
+these tables. Positive extrapolated values still require engineering
+judgment about the range of the input data.
 
 ```sh
 julia --project test/validate_opm_facility.jl /path/to/opm-tests --actionx
@@ -228,6 +241,12 @@ if !audit.valid
     @show first(audit.deviations)
 end
 ```
+
+For conditional schedules, the checker replays the recorded commands
+against the original schedule, checks continuity of the event history and
+verifies definition lifetimes, repetition counts and minimum delays. The
+event log supplies the sampled command values. A report-only run cannot
+independently re-evaluate trigger conditions at unsaved internal steps.
 
 The check rebuilds phase, component and reservoir-volume totals from
 individual wells using the membership and efficiencies at each report.
@@ -253,6 +272,15 @@ to shut a well. The checker verifies the selection, records it in
 For decisions between saved reports, the checker can verify the resulting
 well status. It marks the selection `verified = false` because the rates
 used at the decision time are unavailable.
+
+The self-contained tests in `test/facility_networks.jl` exercise three
+network configurations on the same 18-well VFP fixture. The recycling
+trains exchange gas between production districts and make up local voidage
+with water. The bypass compares a conditional reroute to a prescribed one,
+including a group shutdown and reopening. The transfer test checks that
+splitting an edge into several stages with the same overall efficiency
+preserves well rates and pressures. These links represent group accounting
+and allocation. They do not impose a pipeline pressure-drop equation.
 
 The external deck runner `test/validate_opm_facility.jl` runs this check
 after every simulation. Add `--compare` to print differences from reference

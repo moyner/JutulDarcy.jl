@@ -78,6 +78,7 @@ end
 
 @testitem "Nested groups with VFP" tags = [:ci_well_controls, :wells, :controls, :groups, :input] begin
     include("nested_facility.jl")
+    include("facility_networks.jl")
 end
 
 @testitem "Well limits" tags = [:ci_well_controls, :wells, :controls] begin

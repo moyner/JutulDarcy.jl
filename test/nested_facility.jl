@@ -64,12 +64,13 @@ function nested_verify_vfp(case, state, scenario, step)
     end
 end
 
-function nested_verify_group_balances(case, state, scenario, step)
+function nested_verify_group_balances(case, state, scenario, step;
+        parents = Dict(NESTED_GROUP_PARENTS), efficiency = Dict(NESTED_EFFICIENCIES),
+        routing = Dict{Symbol, Symbol}(), uptime = Dict{Symbol, Float64}())
     model = case.model[:Facility]
     f = state[:Facility]
-    parents = Dict(NESTED_GROUP_PARENTS)
-    efficiency = Dict(NESTED_EFFICIENCIES)
     if scenario == :allocation && step >= 2
+        routing[:P6] = :SPAD3
         parents[:NPAD2] = :SMAN1
         efficiency[:NPAD2] = 0.78
     end
@@ -82,9 +83,9 @@ function nested_verify_group_balances(case, state, scenario, step)
         rates = f[well_key]
         rates = ndims(rates) == 1 ? reshape(rates, 1, :) : rates
         for well in nested_facility_wells()
-            group = scenario == :allocation && step >= 2 && well.name == :P6 ? :SPAD3 : well.group
+            group = get(routing, well.name, well.group)
             stream = well.stream == :OIL ? :PRODUCTION : well.stream == :WAT ? :WATER : :GAS
-            factor = 1.0
+            factor = get(uptime, well.name, 1.0)
             while true
                 g = group_index[Symbol(group, "_", stream)]
                 expected[:, g] .+= factor.*rates[:, well_index[well.name]]
