@@ -59,23 +59,34 @@ function facility_well_group_stencil(model, well)
     return model.domain.well_group_stencils[well]
 end
 
-# Register both directions of physical links. A later ACTIONX can enable
-# allocation through an existing edge without changing physical membership.
+# Keep the structural dependencies of the two equations separate. Rate
+# balances read children. Allocation reads the parent multiplier and the
+# rates of any other streams participating in a constraint.
 function facility_member_stencil!(domain, group, well)
-    union!(domain.group_well_stencils[group], (well,))
-    union!(domain.well_group_stencils[well], (group,))
+    push!(domain.group_well_stencils[group], well)
+    push!(domain.well_group_stencils[well], group)
 end
 
-function facility_group_link!(domain, a, b)
-    union!(domain.group_stencils[a], (b,))
-    union!(domain.group_stencils[b], (a,))
+function facility_parent_stencil!(domain, child, parent)
+    push!(domain.child_stencils[parent], child)
+    push!(domain.allocation_stencils[child], parent)
+end
+
+function finalize_facility_stencils!(domain)
+    for stencils in (domain.child_stencils, domain.allocation_stencils,
+            domain.group_well_stencils, domain.well_group_stencils)
+        for indices in stencils
+            sort!(unique!(indices))
+        end
+    end
+    return domain
 end
 
 function facility_limit_stencil!(domain, g, limit)
     # Voidage is lagged. Only fully implicit targets add Jacobian entries.
     limit.quantity == :vrep && return
-    limit.source != 0 && union!(domain.group_stencils[g], (limit.source,))
-    union!(domain.group_stencils[g], limit.other_injection)
+    limit.source != 0 && push!(domain.allocation_stencils[g], limit.source)
+    append!(domain.allocation_stencils[g], limit.other_injection)
 end
 
 function facility_schedule_stencils!(domain::WellGroup, schedules)
@@ -84,13 +95,13 @@ function facility_schedule_stencils!(domain::WellGroup, schedules)
             facility_member_stencil!(domain, g, w)
         end
         for child in schedule.children[g]
-            facility_group_link!(domain, g, child)
+            facility_parent_stencil!(domain, child, g)
         end
         for limit in schedule.limits[g]
             facility_limit_stencil!(domain, g, limit)
         end
     end
-    return domain
+    return finalize_facility_stencils!(domain)
 end
 
 group_rate_count(system, ::Val{:component}) = number_of_components(system.multiphase)
@@ -152,7 +163,7 @@ function Jutul.update_equation_in_entity!(out, g, state, state0, eq::GroupRateBa
         for w in domain.group_well_stencils[g]
             r += 0*well_rate_for_group(state, kind, c, w)
         end
-        for child in domain.group_stencils[g]
+        for child in domain.child_stencils[g]
             r += 0*rates[c, child]
         end
         out[c] = r*group_rate_scale(kind)
@@ -435,7 +446,7 @@ function Jutul.update_equation_in_entity!(out, g, state, state0, eq::GroupAlloca
         end
     end
     r += 0*state.GroupSurfacePhaseRates[1, g] + 0*state.GroupReservoirRates[1, g]
-    for other in model.domain.group_stencils[g]
+    for other in model.domain.allocation_stencils[g]
         r += 0*multipliers[other] + 0*state.GroupSurfacePhaseRates[1, other] +
             0*state.GroupReservoirRates[1, other]
     end

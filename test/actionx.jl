@@ -208,3 +208,44 @@ end
     @test -cfg.requested_controls[:P1].target.value*86400 ≈ 5
     @test validate_facility_constraints(case, states).valid
 end
+
+@testset "Conditional injection stream and parent changes" begin
+    data = deck_group_test_data("""
+    WCONINJE
+    I1 WATER OPEN RATE 15 1* 400 /
+    /
+    ACTIONX
+    SWITCH /
+    FWIR > 10 AND /
+    FGIR = 0 /
+    /
+    GRUPTREE
+    INJ PROD /
+    /
+    WCONINJE
+    'I1' OIL OPEN RATE 12 1* 400 /
+    /
+    ENDACTIO
+    TSTEP
+    2*1 /
+    WCONINJE
+    I1 1* SHUT /
+    /
+    TSTEP
+    1 /
+    """)
+    case = setup_case_from_data_file(data; advanced_facility = true)
+    names = case.model[:Facility].domain.group_symbols
+    @test :FIELD_GAS ∉ names
+    @test :CHILD_OIL ∉ names
+    @test :PROD_OIL in names
+    states = simulate_facility(case; info_level = -1)
+    @test validate_facility_constraints(case, states).valid
+    rate(step, group, ph) = 86400states[step][:Facility][:GroupSurfacePhaseRates][ph, findfirst(==(group), names)]
+    @test rate(1, :FIELD_WATER, 1) ≈ 15 atol = 0.01
+    @test rate(1, :PROD_OIL, 2) ≈ 0 atol = 0.01
+    @test rate(2, :FIELD_WATER, 1) ≈ 0 atol = 0.01
+    @test rate(2, :PROD_OIL, 2) ≈ 12 atol = 0.01
+    @test rate(2, :FIELD_OIL, 2) ≈ 12 atol = 0.01
+    @test rate(3, :FIELD_OIL, 2) ≈ 0 atol = 0.01
+end

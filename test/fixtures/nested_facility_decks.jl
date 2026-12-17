@@ -356,13 +356,13 @@ TSTEP
     return nothing
 end
 
-function nested_facility_case(scenario)
+function nested_facility_case(scenario; facility_streams = :reachable)
     return mktempdir() do dir
         path = joinpath(dir, "NESTED.DATA")
         open(path, "w") do io
             write_nested_facility_deck(io, scenario)
         end
         data = GeoEnergyIO.parse_data_file(path; silent = true)
-        JutulDarcy.setup_case_from_data_file(data; advanced_facility = true)
+        JutulDarcy.setup_case_from_data_file(data; advanced_facility = true, facility_streams)
     end
 end

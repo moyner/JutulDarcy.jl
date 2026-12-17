@@ -259,7 +259,7 @@ end
 # Replacing a transfer edge by a series of stations with the same combined
 # uptime must preserve every well's operating point. Vary the station count
 # independently on the two production paths and on the return path.
-function staged_transfer_network(stages)
+function staged_transfer_network(stages; facility_streams = :reachable)
     edges, efficiencies = String[], String[]
     for (path, root, n, uptime) in zip(("N", "S", "R"), ("NORTH", "SOUTH", "RETURN"),
             stages, (0.91, 0.86, 0.94))
@@ -298,21 +298,35 @@ function staged_transfer_network(stages)
     /
     TSTEP
     0.25 /
-    """)
+    """; facility_streams)
 end
 
 @testset "Equivalent transfer networks with different depths" begin
     direct = staged_transfer_network((1, 1, 1))
     staged = staged_transfer_network((17, 13, 23))
     simulate(c) = simulate_facility(c; info_level = -1, nonlinear_tolerance = 1e-5, well_acceptance_factor = 1.0)
-    baseline, states = simulate(direct), simulate(staged)
+    full = staged_transfer_network((17, 13, 23); facility_streams = :all)
+    baseline, states, reference = simulate(direct), simulate(staged), simulate(full)
+    names = staged.model[:Facility].domain.group_symbols
+    all_names = full.model[:Facility].domain.group_symbols
+    kept = indexin(names, all_names)
+    omitted = setdiff(eachindex(all_names), kept)
+    @test length(names) < length(all_names) ÷ 2
+    @test validate_facility_constraints(full, reference).valid
     @test validate_facility_constraints(direct, baseline).valid
     @test validate_facility_constraints(staged, states).valid
     @test length(states) == length(baseline) == 2
     for (step, state) in enumerate(states)
         nested_verify_vfp(staged, state, :transfer, step)
+        ref = reference[step][:Facility]
+        for key in (:GroupSurfacePhaseRates, :GroupSurfaceComponentRates, :GroupReservoirRates)
+            @test state[:Facility][key] ≈ ref[key][:, kept] rtol = 1e-7
+            @test maximum(abs, ref[key][:, omitted]) < 1e-10
+        end
+        @test state[:Facility][:GroupRateMultiplier] ≈ ref[:GroupRateMultiplier][kept] rtol = 1e-7
         for key in (:SurfacePhaseRates, :SurfaceComponentRates, :WellReservoirVolumeRate,
                 :BottomHolePressure, :TubingHeadPressure)
+            @test state[:Facility][key] ≈ ref[key] rtol = 1e-7
             @test state[:Facility][key] ≈ baseline[step][:Facility][key] rtol = 1e-5
         end
         rate(g, ph) = nested_group_rate(staged, state, g; phase = ph)

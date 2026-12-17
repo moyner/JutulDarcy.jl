@@ -25,7 +25,8 @@ mutable struct WellGroup <: WellControllerDomain
     group_symbols::Vector{Symbol}
     advanced::Bool
     group_well_stencils::Vector{Vector{Int}}
-    group_stencils::Vector{Vector{Int}}
+    child_stencils::Vector{Vector{Int}}
+    allocation_stencils::Vector{Vector{Int}}
     well_group_stencils::Vector{Vector{Int}}
 end
 
@@ -65,11 +66,12 @@ function WellGroup(wells::Vector{Symbol};
         end
     end
     group_well_stencils = [copy(get(group_to_well_numbers, g, Int[])) for g in group_symbols]
-    group_stencils = [Int[] for g in group_symbols]
+    child_stencils = [Int[] for g in group_symbols]
+    allocation_stencils = [Int[] for g in group_symbols]
     well_group_stencils = [Int[] for w in wells]
     return WellGroup(wells, can_shut_producers, can_shut_injectors, well_to_group,
         group_to_wells, group_to_well_numbers, group_use_potentials, group_symbols, advanced,
-        group_well_stencils, group_stencils, well_group_stencils)
+        group_well_stencils, child_stencils, allocation_stencils, well_group_stencils)
 end
 
 struct FacilityVariablesForWell{T}
@@ -94,8 +96,12 @@ struct FacilityVariablesForWell{T}
 end
 
 function FacilityVariablesForWell(model::FacilityModel, state, well::Symbol; drop_ad = false)
+    return FacilityVariablesForWell(model, state, get_well_position(model.domain, well); drop_ad)
+end
+
+function FacilityVariablesForWell(model::FacilityModel, state, pos::Integer; drop_ad = false)
     sys = model.system.multiphase
-    pos = get_well_position(model.domain, well)
+    well = model.domain.well_symbols[pos]
     bhp = state.BottomHolePressure[pos]
     qmass = state.TotalSurfaceMassRate[pos]
     qw = qo = qg = zero(qmass)
@@ -113,7 +119,7 @@ function FacilityVariablesForWell(model::FacilityModel, state, well::Symbol; dro
     return FacilityVariablesForWell(pos, well, bhp, qmass, qw, qo, qg; drop_ad = drop_ad)
 end
 
-function FacilityVariablesForWell(model::FacilityModel, state::AbstractDict, well::Symbol; drop_ad = false)
+function FacilityVariablesForWell(model::FacilityModel, state::AbstractDict, well::Integer; drop_ad = false)
     return FacilityVariablesForWell(model, JutulStorage(state), well; drop_ad = drop_ad)
 end
 

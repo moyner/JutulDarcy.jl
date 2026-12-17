@@ -120,6 +120,9 @@ is [`setup_case_from_data_file`](@ref).
   model. The `POLYMER` keyword activates polymer independently.
 - `advanced_facility = false` selects the coupled facility equations when set
   to `true`. Enable it for nested allocation or VFP controls.
+- `facility_streams = :reachable` allocates production and all potentially
+  connected or constrained injection streams. Use `:all` to retain all
+  four streams for every physical group.
 - `group_shutdown_interval = :report` checks discrete group limits at the
   end of each report step. Use `:ministep` for every accepted solver step.
 - `cell_nz = 1` sets the number of depth samples per cell for `EQUIL`
@@ -142,6 +145,7 @@ function setup_case_from_parsed_data(datafile;
         process_pinch = true,
         include_tracers = true,
         advanced_facility::Bool = false,
+        facility_streams::Symbol = :reachable,
         group_shutdown_interval::Symbol = :report,
         cell_nz = 1,
         kwarg...
@@ -241,8 +245,12 @@ function setup_case_from_parsed_data(datafile;
     if !skip_wells && !isempty(deck_groups) && !haskey(kwarg, :well_groups)
         extra_arg[:well_groups] = deck_groups
     end
+    if !isnothing(actions) && isempty(wells)
+        throw(ArgumentError("ACTIONX requires wells in the advanced facility model."))
+    end
     if advanced_facility && !isempty(wells)
-        extra_arg[:facility_group_symbols] = deck_facility_group_symbols(datafile["SCHEDULE"], actions)
+        topology = deck_facility_topology(datafile["SCHEDULE"], actions; streams = facility_streams)
+        extra_arg[:facility_group_symbols] = topology.symbols
     end
     if sys isa CompositionalSystem && haskey(props, "SSHIFTS")
         extra_arg[:facility_system] = FacilitySystem(sys_facility)
@@ -387,7 +395,7 @@ function setup_case_from_parsed_data(datafile;
         forces = parse_forces(model, datafile, sys, wells, controls, limits, cstep, dt, well_forces;
             group_shutdown_interval)
         if !isnothing(actions)
-            attach_deck_actions!(model, forces, actions)
+            attach_deck_actions!(model, forces, actions, topology)
         end
     end
     msg("Complete in $(round(t_forces, sigdigits = 3)) seconds.")

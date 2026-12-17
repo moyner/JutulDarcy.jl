@@ -2,31 +2,82 @@ const DECK_PRODUCTION = :PRODUCTION
 const DECK_FACILITY_STREAMS = (DECK_PRODUCTION, :WATER, :OIL, :GAS)
 
 deck_injection_stream(phase) = phase == "WAT" ? :WATER : Symbol(phase)
+unspecified_shut_stream(rec) = rec[2] == "Default" && rec[3] in ("SHUT", "STOP")
 deck_group_symbol(group, stream) = Symbol(group, "_", stream)
 
-function deck_facility_group_symbols(schedule, actions = nothing)
+# Build the union of possible connections before allocating primary variables.
+# Flow direction, membership and ancestry can change independently. Taking the
+# closure over possible parents is conservative even when actions are conditional.
+function deck_facility_topology(schedule, actions = nothing; streams = :reachable)
+    streams in (:reachable, :all) || throw(ArgumentError("facility_streams must be :reachable or :all."))
     names = Set([:FIELD])
-    for spec in values(schedule["WELSPECS"])
-        push!(names, Symbol(spec.group))
+    parents = Dict{Symbol, Set{Symbol}}()
+    memberships = Dict{Symbol, Set{Symbol}}()
+    roles = Dict{Symbol, Set{Symbol}}()
+    required = Set{Tuple{Symbol, Symbol}}()
+    for (well, spec) in schedule["WELSPECS"]
+        group = Symbol(spec.group)
+        push!(names, group)
+        memberships[Symbol(well)] = Set([group])
+        roles[Symbol(well)] = Set([DECK_PRODUCTION])
     end
     steps = schedule["STEPS"]
     for step in (isnothing(actions) ? steps : Iterators.flatten((steps, actions.structure)))
-        for record in get(step, "GRUPTREE", [])
-            union!(names, Symbol.(record[1:2]))
+        for record in get(step, "GRUPTREE", ())
+            child, parent = Symbol.(record[1:2])
+            push!(names, child, parent)
+            push!(get!(Set{Symbol}, parents, child), parent)
         end
-        for key in ("WELSPECS", "GCONPROD", "GCONINJE", "GEFAC", "GCONSALE", "GCONSUMP", "GECON")
-            ix = key == "WELSPECS" ? 2 : 1
-            for record in get(step, key, [])
-                push!(names, Symbol(record[ix]))
+        for record in get(step, "WELSPECS", ())
+            group = Symbol(record[2])
+            push!(names, group)
+            push!(memberships[Symbol(record[1])], group)
+        end
+        for key in ("WCONINJE", "WCONINJH", "WCONINJ"), rec in get(step, key, ())
+            haskey(roles, Symbol(rec[1])) || throw(ArgumentError("$key references unknown well $(rec[1])."))
+            unspecified_shut_stream(rec) && continue
+            push!(roles[Symbol(rec[1])], deck_injection_stream(rec[2]))
+        end
+        for key in ("GCONPROD", "GCONINJE", "GEFAC", "GCONSALE", "GCONSUMP", "GECON")
+            for record in get(step, key, ())
+                group = Symbol(record[1])
+                push!(names, group)
                 if key == "GCONINJE"
-                    for name in record[11:12]
-                        isempty(name) || push!(names, Symbol(name))
+                    push!(required, (group, deck_injection_stream(record[2])))
+                    for source in record[11:12]
+                        isempty(source) || push!(names, Symbol(source))
                     end
+                elseif key == "GCONSALE"
+                    push!(required, (group, :GAS))
                 end
             end
         end
     end
-    return vec([deck_group_symbol(name, stream) for stream in DECK_FACILITY_STREAMS, name in sort!(collect(names))])
+    for (well, groups) in memberships, group in groups, stream in roles[well]
+        push!(required, (group, stream))
+    end
+    # Production is the physical group index, including for mixed-stream
+    # economic shutdowns and for wells awaiting their first control.
+    for name in names
+        push!(required, (name, DECK_PRODUCTION))
+    end
+    pending = collect(required)
+    while !isempty(pending)
+        group, stream = pop!(pending)
+        stream in DECK_FACILITY_STREAMS || throw(ArgumentError("Unsupported injection stream $stream."))
+        group == :FIELD && continue
+        push!(required, (:FIELD, stream))
+        for parent in get(parents, group, ())
+            link = (parent, stream)
+            if !(link in required)
+                push!(required, link)
+                push!(pending, link)
+            end
+        end
+    end
+    symbols = [deck_group_symbol(g, s) for g in sort!(collect(names)) for s in DECK_FACILITY_STREAMS
+        if streams == :all || (g, s) in required]
+    return (; symbols, memberships, roles)
 end
 
 function deck_economic_limits(record)
@@ -97,8 +148,11 @@ function deck_injection_limits(record, group_position)
         end
         other = Int[]
         if quantity in (:resv, :vrep)
-            other = [group_position[deck_group_symbol(group, ph)]
-                for ph in DECK_FACILITY_STREAMS if ph != stream && ph != DECK_PRODUCTION]
+            for ph in DECK_FACILITY_STREAMS
+                ph in (stream, DECK_PRODUCTION) && continue
+                j = get(group_position, deck_group_symbol(group, ph), 0)
+                j == 0 || push!(other, j)
+            end
         end
         push!(limits, FacilityGroupLimit(quantity, source == 0 ? v : 0.0;
             source, source_factor = source == 0 ? 0.0 : -v, other_injection = other))
@@ -291,7 +345,11 @@ function parse_facility_schedules(model, data; group_shutdown_interval = :report
                     well = Symbol(rec[1])
                     spec = deck_well_vfp_record(key, rec)
                     rec[spec.injection ? 3 : 2] == "OPEN" && push!(open_wells, well)
-                    streams[well] = spec.injection ? deck_injection_stream(rec[2]) : DECK_PRODUCTION
+                    # A status-only closure has no new fluid. Keep the
+                    # previous stream for the balance and any later reopen.
+                    if !(spec.injection && unspecified_shut_stream(rec))
+                        streams[well] = spec.injection ? deck_injection_stream(rec[2]) : DECK_PRODUCTION
+                    end
                     table_by_well[well] = spec
                 end
             elseif key == "WELOPEN"

@@ -149,17 +149,47 @@ function setup_deck_actions(data, advanced)
     # Resolve structural references before building the model. Only names
     # and stream dependencies matter here, never the dynamic target value.
     structure = OrderedDict{String, Any}[]
+    wells = Symbol.(collect(keys(data["SCHEDULE"]["WELSPECS"])))
     for action in definitions, (key, records) in action.commands
-        key in ACTION_GROUP_KEYS || key == "WELSPECS" || continue
-        # Group and source names are literal fields. Only the presence
-        # of a numeric target matters for the potential connections.
+        if key in ("WCONINJE", "WCONINJH")
+            # Any well can match '?' at an accepted step. Use the same
+            # selector expansion and record parser as the runtime command.
+            records = expand_action_targets(action, key, records, wells, wells)
+        elseif !(key in ACTION_GROUP_KEYS || key == "WELSPECS")
+            continue
+        end
         resolve = (target, variable) -> 0.0
         push!(structure, parse_action_command(data, key, records; resolve))
     end
     return (; definitions, expires, start, scales, data, connections = Dict{Symbol, Any}(), structure)
 end
 
-function attach_deck_actions!(model, forces, program)
+function expand_action_targets(action, key, records, all_wells, wells)
+    resolved = String[]
+    for record in records
+        fields = split(GeoEnergyIO.InputParser.replace_quotes(record), r"[,\s]+"; limit = 2)
+        name = strip(fields[1], [' ', '\''])
+        names = if key in ACTION_WELL_KEYS
+            if name == "?"
+                isempty(wells) && throw(ArgumentError("ACTIONX $(action.name) has '?' without a well match."))
+                wells
+            else
+                matches = filter(w -> GeoEnergyIO.InputParser.matches_deck_name(name, w), all_wells)
+                isempty(matches) && throw(ArgumentError("ACTIONX $(action.name): no wells match $name."))
+                matches
+            end
+        else
+            (Symbol(name),)
+        end
+        for target in names
+            rest = length(fields) == 1 ? "" : fields[2]
+            push!(resolved, "'$target' $rest")
+        end
+    end
+    return resolved
+end
+
+function attach_deck_actions!(model, forces, program, topology)
     haskey(model.models, :Facility) || throw(ArgumentError("ACTIONX requires a facility."))
     domain = model[:Facility].domain
     mesh = physical_representation(model[:Reservoir].data_domain)
@@ -173,21 +203,19 @@ function attach_deck_actions!(model, forces, program)
     groups = domain.group_symbols
     positions = Dict(name => i for (i, name) in enumerate(groups))
     index(name, stream) = positions[deck_group_symbol(name, stream)]
-    membership = Dict(Symbol(w) => Set([Symbol(spec.group)]) for (w, spec) in program.data["SCHEDULE"]["WELSPECS"])
-    for step in Iterators.flatten((program.data["SCHEDULE"]["STEPS"], program.structure)), rec in get(step, "WELSPECS", ())
-        push!(membership[Symbol(rec[1])], Symbol(rec[2]))
-    end
-    for (i, name) in enumerate(domain.well_symbols), group in membership[name], stream in DECK_FACILITY_STREAMS
+    for (i, name) in enumerate(domain.well_symbols), group in topology.memberships[name],
+            stream in topology.roles[name]
         facility_member_stencil!(domain, index(group, stream), i)
     end
     for step in program.structure
         for (child, parent) in get(step, "GRUPTREE", ()), stream in DECK_FACILITY_STREAMS
-            g, p = index(child, stream), index(parent, stream)
-            facility_group_link!(domain, g, p)
+            haskey(positions, deck_group_symbol(child, stream)) || continue
+            facility_parent_stencil!(domain, index(child, stream), index(parent, stream))
         end
         for rec in get(step, "GCONSALE", ())
             prod, inj = index(first(rec), DECK_PRODUCTION), index(first(rec), :GAS)
-            facility_group_link!(domain, prod, inj)
+            push!(domain.allocation_stencils[prod], inj)
+            push!(domain.allocation_stencils[inj], prod)
         end
         for rec in get(step, "GCONINJE", ())
             g = index(rec[1], deck_injection_stream(rec[2]))
@@ -196,6 +224,7 @@ function attach_deck_actions!(model, forces, program)
             end
         end
     end
+    finalize_facility_stencils!(domain)
     for f in forces
         f[:Facility] = merge(f[:Facility], (; actionx = program))
     end
@@ -235,6 +264,9 @@ function action_summary(ctx, key, selector)
     else
         throw(ArgumentError("Unsupported ACTIONX quantity $key."))
     end
+    if prefix != 'W' && !(deck_group_symbol(selector, DECK_PRODUCTION) in model.domain.group_symbols)
+        throw(ArgumentError("Unknown ACTIONX group $selector."))
+    end
     if prefix != 'W' && q in ("MWPR", "MWIN")
         s = f.WellGroupConfiguration.schedule
         function flowing(g)
@@ -251,8 +283,7 @@ function action_summary(ctx, key, selector)
         total = 0
         for stream in streams
             g = findfirst(==(deck_group_symbol(selector, stream)), model.domain.group_symbols)
-            isnothing(g) && throw(ArgumentError("Unknown ACTIONX group $selector."))
-            total += flowing(g)
+            isnothing(g) || (total += flowing(g))
         end
         return total
     end
@@ -262,7 +293,7 @@ function action_summary(ctx, key, selector)
         else
             stream = injection ? (phase == :grat ? :GAS : phase == :orat ? :OIL : :WATER) : DECK_PRODUCTION
             g = findfirst(==(deck_group_symbol(selector, stream)), model.domain.group_symbols)
-            isnothing(g) && throw(ArgumentError("Unknown ACTIONX group $selector."))
+            isnothing(g) && return 0.0
             v = advanced_group_rate(model, f, g, phase)
         end
         return max(0.0, injection ? v : -v)/(phase == :grat ? scales.gas : scales.liquid)
@@ -416,27 +447,7 @@ function resolve_action(ctx, action, wells)
             push!(commands, OrderedDict{String, Any}("UDQ" => records))
             continue
         end
-        resolved = String[]
-        for record in records
-            fields = split(GeoEnergyIO.InputParser.replace_quotes(record), r"[,\s]+"; limit = 2)
-            name = strip(fields[1], [' ', '\''])
-            names = if key in ACTION_WELL_KEYS
-                if name == "?"
-                    isempty(wells) && throw(ArgumentError("ACTIONX $(action.name) has '?' without a well match."))
-                    wells
-                else
-                    matches = filter(w -> GeoEnergyIO.InputParser.matches_deck_name(name, w), ctx.model.domain.well_symbols)
-                    isempty(matches) && throw(ArgumentError("ACTIONX $(action.name): no wells match $name."))
-                    matches
-                end
-            else
-                (Symbol(name),)
-            end
-            for target in names
-                rest = length(fields) == 1 ? "" : fields[2]
-                push!(resolved, "'$target' $rest")
-            end
-        end
+        resolved = expand_action_targets(action, key, records, ctx.model.domain.well_symbols, wells)
         function resolve(target, variable)
             x = action_value(ctx, variable, Symbol(target))
             isfinite(x) || throw(ArgumentError("Nonfinite ACTIONX argument $variable for $target."))
