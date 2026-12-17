@@ -87,7 +87,7 @@ GroupSurfaceGasRateTarget
 GroupSurfaceWaterRateTarget
 ```
 
-### Advanced facility for DATA files
+### Advanced facility
 
 Enable the advanced facility when setting up a deck with nested group
 constraints, gas reinjection, voidage replacement or VFP tables. Run the
@@ -120,6 +120,48 @@ describe flowing conditions. A group counts direct well rates weighted
 by `WEFAC` and child rates weighted by each child's `GEFAC`. The full
 product of efficiencies along the path to `FIELD` determines the effective
 rate exchanged with the reservoir.
+
+#### Constructing a schedule in Julia
+
+Give each production or injection stream a name at model setup. Names
+do not have to follow the DATA reader's suffix convention. The example
+assumes two producers `:P1`, `:P2` and one water injector `:I` in a
+water/oil model.
+
+```julia
+model = setup_reservoir_model(domain, system; wells, advanced_facility = true,
+    facility_group_symbols = [:Field, :Pad, :Return])
+table = (datum_depth = 15.0, rate_type = :LIQ, flow = [0.0, 0.1],
+    thp = [20e5, 90e5], values = 1e5 .* [70 140; 170 240])
+v = WellVFP(table; thp_limit = 25e5)
+schedule = FacilitySchedule(model;
+    members = (Pad = [:P1, :P2], Return = [:I]),
+    parents = (Pad = :Field,), injection_groups = [:Return],
+    limits = (Field = (lrat = 0.003,),
+        Return = (vrep = (source = :Field, fraction = 0.75),)),
+    efficiencies = (Pad = 0.8,), well_guides = (P1 = 2.0, P2 = 1.0),
+    vfp = (P1 = v, P2 = v))
+producer = ProducerControl(SurfaceLiquidRateTarget(-0.05))
+injector = InjectorControl(TotalRateTarget(0.05), [1.0, 0.0];
+    density = 1000.0, phases = ((1, 1.0),))
+forces = setup_reservoir_forces(model; facility_schedule = schedule,
+    control = (P1 = producer, P2 = producer, I = injector),
+    limits = (P1 = (bhp = 100e5,), P2 = (bhp = 100e5,), I = (bhp = 350e5,)))
+```
+
+Use ordinary well controls for the individual limits and positive SI
+magnitudes for the group limits. Each group has a single flow direction.
+A surface rate with a `source` and `fraction` specifies reinjection.
+Use `other_injection` to name injection streams to subtract from a
+replacement target. Set `basis = (Field = :orat,)` to specify the guide
+basis when several caps apply. A child that accepts a parent allocation
+inherits its basis. `shutdown = (Pad = (wct = 0.95,),)` enables discrete
+water-cut closures. `open_wells` contains explicit reopening events.
+
+Build the schedules for all reports before simulator initialization so
+the Jacobian includes every possible link. Only changes to a schedule
+require new forces. A model with a hydraulic network alone can omit
+`facility_group_symbols` and use `FacilitySchedule(model; vfp)`.
 
 #### Unknowns and equations
 
@@ -171,10 +213,34 @@ The VFP pressure constraint uses the forward table at the prescribed
 THP, so the control equation remains well defined on a flat segment.
 The THP equation inverts the piecewise linear curve and differentiates
 the selected segment with respect to current rates and BHP. On a folded
-curve, prefer a root satisfying the pressure bound, then the one closest
-to the last accepted THP. If no root exists, a unit-slope continuation
+curve, minimize violation of the pressure bound, prefer roots within the
+table, then choose the one closest to the last accepted THP. On a plateau,
+project the previous THP onto the feasible interval. At folds and ties the
+selected derivative is one-sided. If no root exists, a unit-slope continuation
 keeps the iteration finite. The audit compares the result with the
 forward table. At zero flow a well with a table reports zero THP.
+
+A second ambiguity occurs when the inflow and tubing curves intersect
+at several flow rates. For a newly opened well the pre-solver estimates
+a linear inflow curve from the BHP-limited solution and scans every flow
+interval for the largest feasible rate. An open producer that settled at
+zero flow continues from zero if the estimated static head prevents a
+natural start. Use an explicit `OPEN` event or `open_wells` in a new
+Julia schedule step to try the high-rate branch again.
+
+If the flowing solution disappears during a coupled solve, the solver
+checks the current pressure bound against all knots up to the estimated
+BHP-limited capacity. When a falling tubing curve has no feasible
+intersection it tries a zero-flow iterate. These estimates only initialize
+Newton iterations. The final solution must satisfy the coupled equations
+with the live pressures and rates.
+
+The interpolator and selected inverse segment support automatic
+differentiation of rates, pressures, table values and lift settings.
+Branch changes, discrete shutdowns and reopening decisions are
+nondifferentiable. When several solutions exist, passing a constraint
+audit alone does not establish accuracy. Check timestep and tolerance
+sensitivity as well.
 
 The `REIN` target and sales constraints follow current production and
 injection in the Newton system. A total `RESV` cap includes the current
@@ -224,6 +290,33 @@ case = setup_case_from_data_file("FIELD.DATA"; advanced_facility = true,
 states = simulate_facility(case)
 p = last(states)[:Facility][:ManifoldPressure] # Pa in input node order
 ```
+
+With a network, the coupled solver defaults to
+`well_outer_iterations_limit = 2`. The second well solve updates all
+manifolds after the first reservoir correction. The BHP-limited potential
+solve still runs only once per timestep. Both the reservoir and the
+network participate in the coupled Newton solve.
+
+For a DATA file, the advanced facility reads a fixed `NETWORK` with
+`BRANPROP` and `NODEPROP` in the initial schedule. Branches run from the
+well side to one fixed-pressure terminal. A production VFP table gives
+the branch inlet pressure at the outlet THP. Table number 9999 connects
+nodes at equal pressure. For the same law in Julia, use
+`VFPBranch(table, phases; lift)` as the pressure drop function. A supplied
+`production_network` overrides the deck hydraulics. Scheduled changes to
+the graph or its branch tables, automatic node chokes and routing lift
+gas through nodes are unsupported.
+
+To validate the Model 5 decks from a local opm-tests checkout, run
+
+```sh
+julia --project test/validate_opm_facility.jl /path/to/opm-tests --network --sensitivity
+```
+
+This checks the static and coupled solutions, then compares saved oil
+rates on a two-day grid with the default nonlinear tolerance, `1e-5`
+and `1e-6`. The step counts show any additional timestep cuts. Omit
+`--sensitivity` for a single coupled run per deck.
 
 Each node has one outlet. A line to `nothing` ends at the fixed separator
 pressure. Different branches can merge, and well membership is independent
@@ -456,6 +549,9 @@ steps never select a well. The fixed-reservoir solver uses one solve per
 report and therefore gives both options the same decision times.
 
 ```@docs
+FacilitySchedule
+WellVFP
+VFPBranch
 ProductionNetwork
 simulate_facility
 validate_facility_constraints

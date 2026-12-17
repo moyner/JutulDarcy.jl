@@ -251,6 +251,11 @@ function setup_case_from_parsed_data(datafile;
     if advanced_facility && !isempty(wells)
         topology = deck_facility_topology(datafile["SCHEDULE"], actions; streams = facility_streams)
         extra_arg[:facility_group_symbols] = topology.symbols
+        if !haskey(kwarg, :production_network)
+            extra_arg[:production_network] = deck_production_network(datafile, sys_facility, wells)
+        end
+    elseif !isempty(wells) && any(s -> haskey(s, "BRANPROP") || haskey(s, "NODEPROP"), datafile["SCHEDULE"]["STEPS"])
+        throw(ArgumentError("A deck gathering network requires advanced_facility = true."))
     end
     if sys isa CompositionalSystem && haskey(props, "SSHIFTS")
         extra_arg[:facility_system] = FacilitySystem(sys_facility)
@@ -810,7 +815,7 @@ function deck_perforation_mask(domain, wspec, compdat, i, ijk_lookup, well_contr
     return mask
 end
 
-function deck_force_controls!(wforce, model, ctrl, lim, schedule, i)
+function deck_force_controls(wforce, ctrl, lim, i)
     ctrl_s = Dict{Symbol, Any}()
     for (k, v) in pairs(ctrl)
         wf_k = wforce[Symbol(k)]
@@ -821,21 +826,6 @@ function deck_force_controls!(wforce, model, ctrl, lim, schedule, i)
             end
         end
         ctrl_s[Symbol(k)] = v
-    end
-    if !isnothing(schedule)
-        # Match the WEFAC treatment in parse_schedule. Scaling both the
-        # connection and the surface source preserves flowing drawdown
-        # while the reservoir sees the time-averaged field withdrawal.
-        for (j, name) in enumerate(model[:Facility].domain.well_symbols)
-            factor = schedule.well_group_efficiency[j]
-            control = ctrl_s[name]
-            (isone(factor) || control isa DisabledControl) && continue
-            ctrl_s[name] = replace_target(control, control.target; factor = factor*control.factor)
-            wf = wforce[name]
-            n = length(physical_representation(model[name]).perforations.reservoir)
-            weights = isnothing(wf.mask) ? fill(factor, n) : factor.*wf.mask.values
-            wforce[name] = merge(wf, (mask = PerforationMask(weights),))
-        end
     end
     lim_s = Dict{Symbol, Any}()
     for (k, v) in pairs(lim)
@@ -920,7 +910,7 @@ function parse_forces(model, datafile, sys, wells, controls, limits, cstep, dt, 
     for (ctrl, lim, wforce) in zip(controls, limits, well_forces)
         i += 1
         schedule = isnothing(schedules) ? nothing : schedules[i]
-        ctrl_s, lim_s = deck_force_controls!(wforce, model, ctrl, lim, schedule, i)
+        ctrl_s, lim_s = deck_force_controls(wforce, ctrl, lim, i)
         f = setup_reservoir_forces(model;
             bc = bc,
             sources = sources,
@@ -2259,7 +2249,7 @@ function parse_control_steps(runspec, props, schedule, sys; advanced_facility = 
             elseif key == "TUNING"
                 # Initial settings are applied in setup_reservoir_simulator.
             elseif key in skip || key in ("GRUPTREE", "GCONPROD", "GCONINJE", "WGRUPCON") ||
-                    (advanced_facility && key in ("ACTIONX", "UDQ", "VFPPROD", "VFPINJ", "WVFPDP", "GEFAC", "GUIDERAT", "GCONSALE", "GCONSUMP", "GECON"))
+                    (advanced_facility && key in ("BRANPROP", "NODEPROP", "ACTIONX", "UDQ", "VFPPROD", "VFPINJ", "WVFPDP", "GEFAC", "GUIDERAT", "GCONSALE", "GCONSUMP", "GECON"))
                 # Already handled
             elseif key == "WSEGVALV"
                 for rec in kword

@@ -342,6 +342,21 @@ function setup_forces(model::SimulationModel{D}; control = nothing, limits = not
             control[w] = DisabledControl()
         end
     end
+    if !isnothing(facility_schedule)
+        schedule = facility_schedule
+        model.domain.advanced || throw(ArgumentError("A facility schedule requires advanced_facility = true."))
+        length(schedule.members) == length(model.domain.group_symbols) &&
+            length(schedule.well_group) == length(wells) ||
+            throw(DimensionMismatch("The facility schedule does not match this model."))
+        for (g, members) in enumerate(schedule.members), i in members
+            c = control[wells[i]]
+            c isa DisabledControl && continue
+            if (c isa InjectorControl) != (schedule.direction[g] == 1)
+                group = model.domain.group_symbols[g]
+                throw(ArgumentError("Control direction for $(wells[i]) disagrees with group $group."))
+            end
+        end
+    end
     # Initialize limits
     if isnothing(limits)
         limits = T()

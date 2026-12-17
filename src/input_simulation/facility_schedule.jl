@@ -218,25 +218,13 @@ function deck_well_vfp_record(key, rec)
     return (injection = true, table = 0, lift = 0.0, limit = Inf, thp_control = false)
 end
 
-# Each stream has its own FIELD root. A node with one physical parent is
-# reachable from exactly one root unless its chain contains a cycle.
-function facility_group_order(parent, children, names)
-    order = findall(iszero, parent)
-    depth = zeros(Int, length(parent))
-    cursor = 1
-    while cursor <= length(order)
-        g = order[cursor]
-        for child in children[g]
-            depth[child] = depth[g] + 1
-            push!(order, child)
-        end
-        cursor += 1
+function deck_vfp_tables(data, keyword)
+    tables = Dict{Int, Any}()
+    for name in ("PROPS", "SOLUTION", "SCHEDULE")
+        section = get(data, name, (;))
+        haskey(section, keyword) && merge!(tables, section[keyword])
     end
-    if length(order) != length(parent)
-        missing = setdiff(eachindex(parent), order)
-        throw(ArgumentError("Cycle in GRUPTREE prevents $(names[first(missing)]) from reaching FIELD."))
-    end
-    return order, depth
+    return tables
 end
 
 function parse_facility_schedules(model, data; group_shutdown_interval = :report, replay_from = nothing)
@@ -262,13 +250,8 @@ function parse_facility_schedules(model, data; group_shutdown_interval = :report
     guide_formula = nothing
     table_by_well = Dict{Symbol, Any}()
     adjustments = Dict{Symbol, Tuple{Float64, Float64}}()
-    prod_tables = Dict{Int, Any}()
-    inj_tables = Dict{Int, Any}()
-    for name in ("PROPS", "SOLUTION", "SCHEDULE")
-        section = get(data, name, (;))
-        haskey(section, "VFPPROD") && merge!(prod_tables, section["VFPPROD"])
-        haskey(section, "VFPINJ") && merge!(inj_tables, section["VFPINJ"])
-    end
+    prod_tables = deck_vfp_tables(data, "VFPPROD")
+    inj_tables = deck_vfp_tables(data, "VFPINJ")
     depth = map(domain.well_symbols) do w
         centers = model[w].data_domain[:cell_centroids]
         return size(centers, 1) < 3 ? 0.0 : centers[3, 1]
@@ -390,10 +373,12 @@ function parse_facility_schedules(model, data; group_shutdown_interval = :report
         physical_parent = zeros(Int, ng)
         children = [Int[] for _ in 1:ng]
         efficiency = ones(ng)
+        direction = ones(Int, ng)
         for (g, group_key) in enumerate(domain.group_symbols)
             split_at = findlast(==('_'), String(group_key))
             name = Symbol(String(group_key)[1:prevind(String(group_key), split_at)])
             stream = Symbol(String(group_key)[nextind(String(group_key), split_at):end])
+            direction[g] = stream == DECK_PRODUCTION ? -1 : 1
             entry = get(stream == DECK_PRODUCTION ? production : injection, group_key, nothing)
             if !isnothing(entry)
                 append!(group_limits[g], entry.limits)
@@ -411,7 +396,7 @@ function parse_facility_schedules(model, data; group_shutdown_interval = :report
             end
         end
         apply_gas_sales!(group_limits, positions, sales, consumption)
-        order, group_depth = facility_group_order(physical_parent, children, domain.group_symbols)
+        order, group_depth = facility_group_order(physical_parent, children, domain.group_symbols; label = "GRUPTREE")
         # Physical ancestry determines uptime and inherited FLD actions.
         # A control break only cuts the chain used for guide allocation.
         uptime = copy(efficiency)
@@ -438,15 +423,7 @@ function parse_facility_schedules(model, data; group_shutdown_interval = :report
                 end
             end
         end
-        allocation_basis = Vector{Union{Nothing, Symbol}}(nothing, ng)
-        for g in order
-            p = control_parent[g]
-            if p != 0 && !isnothing(allocation_basis[p])
-                allocation_basis[g] = allocation_basis[p]
-            elseif !isempty(group_limits[g])
-                allocation_basis[g] = basis[g]
-            end
-        end
+        allocation_basis = facility_allocation_basis(order, control_parent, group_limits, basis)
         members = [Int[] for _ in 1:ng]
         well_group = zeros(Int, nw)
         well_group_efficiency = ones(nw)
@@ -496,7 +473,7 @@ function parse_facility_schedules(model, data; group_shutdown_interval = :report
             phase = preferred[name]
             phase == "GAS" ? :grat : phase in ("WAT", "WATER") ? :wrat : :orat
         end
-        push!(out, FacilitySchedule(members, children, order, efficiency, well_group_efficiency,
+        push!(out, FacilitySchedule(members, children, order, efficiency, well_group_efficiency, direction,
             control_parent, group_limits, group_guide,
             well_group, well_basis, well_guide, well_guide_scale, vfp, guide_formula,
             rules, preferred_rate, open_wells, copy(stop_wells), step_index, group_shutdown_interval))

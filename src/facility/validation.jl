@@ -68,7 +68,7 @@ function validate_facility_constraints(case::JutulCase, states::AbstractVector;
         schedule = force.facility_schedule
         pressures = isnothing(model.domain.network) ? nothing : audit_manifolds!(ctx, model, f)
         audit_well_constraints!(ctx, model, f, force, previous, pressures)
-        if !isnothing(schedule)
+        if !isnothing(schedule) && !isempty(schedule.group_order)
             totals = audit_group_balances!(ctx, model, f, force)
             audit_group_limits!(ctx, model, f, schedule, totals)
             if case.input_data isa AbstractDict && haskey(case.input_data, "SCHEDULE")
@@ -293,6 +293,10 @@ function audit_well_constraints!(ctx, model, f, force, previous, pressures)
             margin = isnothing(bound) ? -Inf : direction*(bhp - bound)
             if !isnothing(vfp)
                 thp = requested == :thp ? target.value : vfp.thp_limit
+                if haskey(limits, :thp)
+                    bound_thp = limits[:thp]
+                    thp = !isfinite(thp) ? bound_thp : direction == -1 ? max(thp, bound_thp) : min(thp, bound_thp)
+                end
                 if connected
                     p = pressures[net.node[i]] + net.choke[i]
                     thp = isfinite(thp) ? max(thp, p) : p
@@ -362,7 +366,7 @@ function audit_group_limits!(ctx, model, f, schedule, totals)
         audit_bound!(ctx, name, :multiplier, m, :min, 0.0, :ratio)
         inherited_active = audit_bound!(ctx, name, :parent_multiplier, m,
             isempty(limits) ? :eq : :max, inherited, :ratio)
-        direction = endswith(String(name), "_PRODUCTION") ? -1 : 1
+        direction = schedule.direction[g]
         active = false
         for l in limits
             q = l.quantity == :vrep ? :resv : l.quantity

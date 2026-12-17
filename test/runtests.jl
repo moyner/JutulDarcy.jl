@@ -81,6 +81,10 @@ end
     include("facility_networks.jl")
 end
 
+@testitem "Julia and deck facility construction" tags = [:ci_well_controls, :wells, :controls, :groups, :vfp] begin
+    include("julia_facility.jl")
+end
+
 @testitem "Implicit subsea gathering network" tags = [:ci_well_controls, :wells, :controls, :groups, :subsea] begin
     include("subsea_network.jl")
 end

@@ -2181,6 +2181,14 @@ function setup_reservoir_forces(model::MultiModel;
     validate_source_terms(sources)
     reservoir_forces = (bc = bc, sources = sources)
     (no_well_controls || has_facility) || error("Model must have facility when well controls are provided.")
+    if !isnothing(facility_schedule)
+        haskey(submodels, :Facility) && submodels.Facility.domain.advanced ||
+            throw(ArgumentError("A facility schedule requires advanced_facility = true."))
+        if !all(isone, facility_schedule.well_group_efficiency)
+            control = isnothing(control) ? Dict{Symbol, Any}() : Dict{Symbol, Any}(pairs(control))
+            kwarg = apply_group_efficiencies!(Dict{Symbol, Any}(kwarg), model, control, facility_schedule)
+        end
+    end
     if haskey(submodels, :Facility)
         # Unified facility for all wells
         facility = model.models.Facility

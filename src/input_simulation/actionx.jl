@@ -540,7 +540,8 @@ function action_overrides(program, current, events, model, forces, replay_from)
         result[name] = merge(forces[name], (; mask))
     end
     filter!(pair -> haskey(result, Symbol(first(pair))), ctrl)
-    control, lim = deck_force_controls!(result, model, ctrl, limits, active, current.step)
+    control, lim = deck_force_controls(result, ctrl, limits, current.step)
+    apply_group_efficiencies!(result, model, control, active)
     result[:Facility] = setup_forces(facility; control, limits = lim, facility_schedule = active)
     return result
 end

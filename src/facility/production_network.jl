@@ -10,7 +10,7 @@ Jutul.need_default_primary(model, ::Union{ManifoldPressure, ManifoldSurfacePhase
 Jutul.variable_scale(::ManifoldPressure) = si_unit(:bar)
 # Keep trial pressures positive for gas volume and other pressure-dependent laws.
 Jutul.relative_increment_limit(::ManifoldPressure) = 0.9
-Jutul.default_value(model, ::ManifoldPressure) = model.domain.network.topology.separator_pressure
+Jutul.default_value(model, ::ManifoldPressure) = value(model.domain.network.topology.separator_pressure)
 Jutul.values_per_entity(model, ::ManifoldSurfacePhaseRates) = length(get_phases(model.system))
 Jutul.number_of_equations_per_entity(model::SimulationModel, ::ManifoldPhaseBalance) = length(get_phases(model.system))
 Jutul.local_discretization(::Union{ManifoldPressureEquation, ManifoldPhaseBalance}, i) = nothing
@@ -91,7 +91,7 @@ function audit_manifolds!(ctx, model, f)
     for i in net.order
         j = net.downstream[i]
         p = j == 0 ? net.separator_pressure : pressures[j]
-        pressures[i] = p + net.losses[i](p, Tuple(view(rates, :, i)))
+        pressures[i] = value(p + net.losses[i](p, Tuple(view(rates, :, i))))
         audit_bound!(ctx, net.names[i], :manifold_pressure, f.ManifoldPressure[i], :eq, pressures[i], :pressure)
     end
     return pressures

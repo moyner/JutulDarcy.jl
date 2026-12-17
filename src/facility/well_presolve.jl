@@ -22,7 +22,13 @@ end
 
 function Jutul.simulator_config!(cfg, sim, ::PrepareStepWellSolver, storage)
     add_option!(cfg, :well_iterations, 25, "Iterations per fixed-reservoir solve attempt. Source-dependent group limits can trigger one retry.", types = Int, values = 0:10000)
-    add_option!(cfg, :well_outer_iterations_limit, 1, "Number of outer iterations for each solve where wells are to be solved.", types = Union{Int, Float64})
+    # On a gathering network the first reservoir correction changes the
+    # inflow curves of every producer sharing the line. Re-equilibrate
+    # the coupled wells and manifolds against that updated reservoir.
+    model = Jutul.get_simulator_model(sim)
+    network = any(k -> !isnothing(model[k].domain.network), storage.facilities)
+    add_option!(cfg, :well_outer_iterations_limit, network ? 2 : 1,
+        "Number of outer Newton iterations with a fixed-reservoir well solve.", types = Union{Int, Float64})
     add_option!(cfg, :well_acceptance_factor, 10.0, "Accept well pre-solve results at this relaxed factor.", types = Float64)
     add_option!(cfg, :well_info_level, -1, "Info level for well solver.", types = Int)
     add_option!(cfg, :well_potential_iterations, 35, "Maximum iterations for BHP-limited well potentials.", types = Int, values = 1:10000)
@@ -36,6 +42,8 @@ function Jutul.prepare_step!(wsol_storage, wsol::PrepareStepWellSolver, storage,
     forces = apply_group_shutdowns(wsol_storage, storage, model, forces)
     if iteration == 1
         update_well_potentials!(wsol_storage, storage, model, dt, forces, config, executor)
+    else
+        restart_unliftable_wells!(wsol_storage, storage, model, forces)
     end
     update_facility_voidage!(wsol_storage, storage, model)
     if iteration == 1
@@ -195,6 +203,66 @@ function estimate_shut_bhp(storage, model, forces, well, fallback)
     return productivity > 0 ? weighted_pressure/productivity : fallback
 end
 
+# During a coupled solve the reservoir can move the inflow curve beyond a
+# fold of the VFP curve. Newton then alternates on either side of the fold.
+# Test all the knots of a local linear inflow approximation before trying
+# the zero-flow branch. This changes only the iterate, never the controls.
+function vfp_lost_flowing_branch(vfp, thp, cond, density, shut, bhp_min)
+    qw, qo, qg = cond.surface_aqueous_rate, cond.surface_liquid_rate, cond.surface_vapor_rate
+    flow = vfp_flow(vfp.table, qw, qo, qg)
+    bhp = cond.bottom_hole_pressure
+    flow > 0 && shut > bhp > bhp_min || return false
+    gradient = (shut - bhp)/flow
+    capacity = (shut - bhp_min)/gradient
+    required(q) = vfp_bhp(vfp, thp, qw, qo, qg, density; flow = q)
+    previous = required(0.0)
+    previous > shut || return false
+    falling = false
+    for knot in Iterators.flatten((vfp.table.flow, (capacity,)))
+        q = min(knot, capacity)
+        p = required(q)
+        p > shut - gradient*q || return false
+        falling |= p < previous
+        previous = p
+        q == capacity && break
+    end
+    return falling
+end
+
+function restart_unliftable_wells!(wsol, storage, model, forces)
+    restarted = false
+    for key in wsol.facilities
+        substorage, facility = Jutul.submodel_evaluation_pair(storage, model, key)
+        state = substorage.state
+        cfg = state.WellGroupConfiguration
+        isnothing(cfg.schedule) && continue
+        for (i, well) in enumerate(facility.domain.well_symbols)
+            vfp = cfg.schedule.vfp[i]
+            isnothing(vfp) && continue
+            ctrl = operating_control(cfg, well)
+            ctrl isa ProducerControl || continue
+            value(state.TotalSurfaceMassRate[i]) < -VFP_MIN_FLOWING_MASS_RATE || continue
+            thp = value(facility_thp_limit(vfp, ctrl, facility.domain, state, i))
+            isfinite(thp) || continue
+            cond = FacilityVariablesForWell(facility, state, i; drop_ad = true)
+            value(vfp_pressure_excess(vfp, thp, cond, state, facility, -1)) > 0 || continue
+            shut = estimate_shut_bhp(storage, model, forces, well, cond.bottom_hole_pressure)
+            limits = something(current_limits(cfg, well), (;))
+            bhp_min = ctrl.target isa BottomHolePressureTarget ? ctrl.target.value :
+                get(limits, :bhp, DEFAULT_MINIMUM_PRESSURE)
+            density = vfp_mixture_density(cond, value(state.WellReservoirVolumeRate[i]), facility.system.multiphase)
+            vfp_lost_flowing_branch(vfp, thp, cond, density, shut, bhp_min) || continue
+            phase = zeros(size(state.SurfacePhaseRates, 1))
+            component = zeros(size(state.SurfaceComponentRates, 1))
+            seed_vfp_solution!(storage, model, (; key, i, well, bhp = shut, thp = 0.0,
+                phase, component, mass = 0.0, volume = 0.0))
+            restarted = true
+        end
+    end
+    restarted && Jutul.update_secondary_variables!(storage, model; targets = wsol.targets)
+    return nothing
+end
+
 function update_well_potentials!(wsol, storage, model, dt, forces, config, executor)
     selected = Tuple{Symbol, Int, Symbol}[]
     vfp_starts = Dict{Tuple{Symbol, Int}, NamedTuple{(:bhp, :flow, :thp), NTuple{3, Float64}}}()
@@ -217,7 +285,7 @@ function update_well_potentials!(wsol, storage, model, dt, forces, config, execu
             basis = potential_basis(facility, state, i, well)
             schedule = cfg.schedule
             vfp = isnothing(schedule) ? nothing : schedule.vfp[i]
-            thp = isnothing(vfp) ? Inf : value(facility_thp_limit(vfp, ctrl, facility.domain.network, state, i))
+            thp = isnothing(vfp) ? Inf : value(facility_thp_limit(vfp, ctrl, facility.domain, state, i))
             if isfinite(thp) && !is_zero_rate_control(ctrl)
                 cond = FacilityVariablesForWell(facility, state, i; drop_ad = true)
                 direction = ctrl isa ProducerControl ? -1 : 1
@@ -317,9 +385,19 @@ function update_well_potentials!(wsol, storage, model, dt, forces, config, execu
                     capacity = vfp_flow(vfp.table, cond.surface_aqueous_rate, cond.surface_liquid_rate, cond.surface_vapor_rate)
                     shut_bhp = vfp_shut_pressure(previous, cond.bottom_hole_pressure, capacity, direction)
                     isnothing(shut_bhp) && continue
+                    # A loaded producer may admit both zero flow and a second,
+                    # disconnected flowing interval. Continue the accepted
+                    # zero-flow branch until it can start against the static
+                    # head, or the operator explicitly reopens it.
+                    prior = substorage.state0.WellGroupConfiguration
+                    loaded = producer && iszero(previous.flow) && !isnothing(prior.schedule) &&
+                        prior.operating_controls[well] isa ProducerControl &&
+                        !is_zero_rate_control(prior.operating_controls[well]) &&
+                        !(schedule.step != prior.schedule.step && well in schedule.open_wells)
                     fraction = vfp_flow_fraction(vfp, previous.thp,
                         cond.surface_aqueous_rate, cond.surface_liquid_rate, cond.surface_vapor_rate,
-                        density, shut_bhp, cond.bottom_hole_pressure, direction)
+                        density, shut_bhp, cond.bottom_hole_pressure, direction;
+                        require_natural_start = loaded)
                     if fraction > 0 || previous.flow > 0
                         bhp = shut_bhp + fraction*(cond.bottom_hole_pressure - shut_bhp)
                         phase = fraction.*value.(state.SurfacePhaseRates[:, i])
@@ -348,11 +426,11 @@ function update_well_potentials!(wsol, storage, model, dt, forces, config, execu
             cfg.solving_potentials = false
         end
         copy_well_primary_variables!(wsol, storage, model; restore = true)
-        Jutul.update_secondary_variables!(storage, model; targets = wsol.targets)
     end
     for guess in vfp_guesses
         seed_vfp_solution!(storage, model, guess)
     end
+    Jutul.update_secondary_variables!(storage, model; targets = wsol.targets)
     return nothing
 end
 

@@ -285,8 +285,8 @@ abstract type WellTarget end
 abstract type SurfaceVolumeTarget <: WellTarget end
 abstract type GroupRateTarget <: WellTarget end
 
-struct TubingHeadPressureTarget <: WellTarget
-    value::Float64
+struct TubingHeadPressureTarget{T} <: WellTarget
+    value::T
 end
 
 function well_target_information(::Union{TubingHeadPressureTarget, Val{:thp}})
@@ -1091,7 +1091,7 @@ mutable struct WellGroupConfiguration{T, O, L}
     solving_potentials::Bool
     freeze_group_scale::Bool
     group_control_scale::Vector{Float64}
-    well_allocation_guides::Vector{Float64}
+    well_allocation_guides::Vector{<:Real}
     guide_samples::Dict{Symbol, GuideRateSample}
     group_shutdowns::Dict{Symbol, GroupWellShutdown}
     action_state::Union{Nothing, AbstractActionState}

@@ -1,8 +1,8 @@
-struct FacilityGroupLimit
+struct FacilityGroupLimit{T,F}
     quantity::Symbol
-    value::Float64
+    value::T
     source::Int
-    source_factor::Float64
+    source_factor::F
     other_injection::Vector{Int}
 end
 
@@ -27,20 +27,21 @@ struct GroupShutdownRule
     wells::Vector{Int}
 end
 
-struct FacilitySchedule <: AbstractFacilitySchedule
+struct FacilitySchedule{E,G,W} <: AbstractFacilitySchedule
     members::Vector{Vector{Int}}
     children::Vector{Vector{Int}}
     group_order::Vector{Int} # Physical parents precede children, across all streams.
-    efficiency::Vector{Float64}
+    efficiency::Vector{E}
     # Product of the physical ancestor efficiencies, independent of whether
     # those groups participate in allocation.
-    well_group_efficiency::Vector{Float64}
+    well_group_efficiency::Vector{E}
+    direction::Vector{Int}
     control_parent::Vector{Int}
     limits::Vector{Vector{FacilityGroupLimit}}
-    group_guide::Vector{Float64}
+    group_guide::Vector{G}
     well_group::Vector{Int}
     well_basis::Vector{Symbol}
-    well_guide::Vector{Float64}
+    well_guide::Vector{W}
     well_guide_scale::Vector{Float64}
     vfp::Vector{Union{Nothing, WellVFP}}
     guide_formula::Union{Nothing, FacilityGuideRate}
@@ -211,7 +212,8 @@ end
 
 function facility_allocation_guides(state, domain, schedule)
     cfg = state.WellGroupConfiguration
-    guides = zeros(length(domain.well_symbols))
+    T = promote_type(eltype(schedule.efficiency), eltype(schedule.group_guide), eltype(schedule.well_guide))
+    guides = zeros(T, length(domain.well_symbols))
     for (well, name) in enumerate(domain.well_symbols)
         schedule.well_group[well] == 0 && continue
         control = operating_control(cfg, name)
@@ -231,9 +233,9 @@ function facility_allocation_guides(state, domain, schedule)
 
     # A group's specified guide sets its share at the parent. Rescale its
     # participating wells together to preserve the allocation within it.
-    factors = ones(length(schedule.children))
-    physical = zeros(length(factors))
-    total = zeros(length(factors))
+    factors = ones(T, length(schedule.children))
+    physical = zeros(T, length(factors))
+    total = zeros(T, length(factors))
     # Bottom up for potential, then propagate the root reference down each
     # participating tree. A group declining parent control starts a new tree.
     for g in Iterators.reverse(schedule.group_order)
@@ -276,7 +278,7 @@ end
 function seed_group_multipliers!(state, model)
     cfg = state.WellGroupConfiguration
     schedule = cfg.schedule
-    isnothing(schedule) && return nothing
+    (isnothing(schedule) || isempty(schedule.group_order)) && return nothing
     well_guides = facility_allocation_guides(state, model.domain, schedule)
     cfg.well_allocation_guides = well_guides
     isempty(cfg.group_control_scale) || return nothing
@@ -285,13 +287,13 @@ function seed_group_multipliers!(state, model)
     basis = fill(:rate, length(m))
     for (well, g) in enumerate(schedule.well_group)
         g == 0 && continue
-        guides[g] += local_well_efficiency(cfg, model.domain, well)*well_guides[well]
+        guides[g] += value(local_well_efficiency(cfg, model.domain, well)*well_guides[well])
         basis[g] = schedule.well_basis[well]
     end
     for g in Iterators.reverse(schedule.group_order)
         parent = schedule.control_parent[g]
         if parent != 0 && guides[g] > 0
-            guides[parent] += schedule.efficiency[g]*guides[g]
+            guides[parent] += value(schedule.efficiency[g])*guides[g]
             basis[parent] = basis[g]
         end
     end
@@ -438,8 +440,7 @@ function Jutul.update_equation_in_entity!(out, g, state, state0, eq::GroupAlloca
         end
         limits = schedule.limits[g]
         if !isempty(limits)
-            name = model.domain.group_symbols[g]
-            direction = endswith(String(name), "_PRODUCTION") ? -1 : 1
+            direction = schedule.direction[g]
             excess = mapreduce(limit -> group_limit_excess(limit, g, state, model, direction), facility_max, limits)
             scale = isempty(cfg.group_control_scale) ? 1.0 : cfg.group_control_scale[g]
             r = group_allocation_residual(excess, r, multiplier, scale)
@@ -506,6 +507,8 @@ function advanced_well_control_equation(ctrl, cond, well, model, state)
             if key == :bhp
                 pressure_excess = facility_max(pressure_excess,
                     direction*(cond.bottom_hole_pressure - limit)/si_unit(:bar))
+            elseif key == :thp && isnothing(vfp)
+                throw(ArgumentError("THP limit for $well requires a VFP table."))
             elseif key in (:rate, :mrat, :orat, :wrat, :grat, :lrat, :resv_rate)
                 q = advanced_well_rate(model, state, i, key)
                 rate_excess = facility_max(rate_excess, rate_limit_excess(direction*q, abs(limit)))
@@ -514,7 +517,7 @@ function advanced_well_control_equation(ctrl, cond, well, model, state)
     end
     if !isnothing(schedule)
         if !isnothing(vfp)
-            thp = facility_thp_limit(vfp, ctrl, model.domain.network, state, i)
+            thp = facility_thp_limit(vfp, ctrl, model.domain, state, i)
             if isfinite(value(thp))
                 pressure_excess = facility_max(pressure_excess,
                     vfp_pressure_excess(vfp, thp, cond, state, model, direction))
@@ -540,7 +543,7 @@ function update_voidage_replacement!(state, schedule::FacilitySchedule)
             if limit.quantity == :vrep
                 production = value(state.GroupReservoirRates[1, limit.source])
                 other_injection = value(other_injection_rate(state, limit))
-                target = max(limit.source_factor*production - other_injection, 0.0)
+                target = max(value(limit.source_factor)*production - other_injection, 0.0)
                 r = state.VoidageReplacementRate[g]
                 state.VoidageReplacementRate[g] = Jutul.replace_value(r, target)
             end

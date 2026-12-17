@@ -14,15 +14,15 @@ is the manifold pressure plus its optional minimum choke drop in Pa. Other
 controls can throttle the well further. Hydraulic balances use simultaneous
 flowing rates, before applying well or group uptime factors.
 """
-struct ProductionNetwork{L}
-    separator_pressure::Float64
+struct ProductionNetwork{L,P,C}
+    separator_pressure::P
     names::Vector{Symbol}
     downstream::Vector{Int}
     children::Vector{Vector{Int}}
     order::Vector{Int}
     losses::Vector{L}
     connections::Dict{Symbol, Int}
-    minimum_choke_drop::Dict{Symbol, Float64}
+    minimum_choke_drop::Dict{Symbol, C}
 end
 
 function ProductionNetwork(separator_pressure, manifolds; minimum_choke_drop = Dict())
@@ -56,34 +56,35 @@ function ProductionNetwork(separator_pressure, manifolds; minimum_choke_drop = D
         pos += 1
     end
     length(order) == length(nodes) || throw(ArgumentError("Cycle in production network."))
-    chokes = Dict{Symbol, Float64}(minimum_choke_drop)
+    C = mapreduce(typeof, promote_type, values(minimum_choke_drop); init = typeof(separator_pressure))
+    chokes = Dict{Symbol, C}(pairs(minimum_choke_drop))
     for (well, dp) in chokes
         haskey(connections, well) || throw(ArgumentError("No network connection for $well."))
         isfinite(dp) && dp >= 0 || throw(ArgumentError("Invalid minimum choke drop for $well."))
     end
     losses = [n.pressure_drop for n in nodes]
-    return ProductionNetwork(Float64(separator_pressure), names, downstream, children,
+    return ProductionNetwork(separator_pressure, names, downstream, children,
         order, losses, connections, chokes)
 end
 
 # Resolve well names once, in the simulator's order (also for merged wells).
-struct ManifoldConnections{N<:ProductionNetwork}
+struct ManifoldConnections{N<:ProductionNetwork,C}
     topology::N
     members::Vector{Vector{Int}}
     node::Vector{Int}
-    choke::Vector{Float64}
+    choke::Vector{C}
 end
 
 function ManifoldConnections(net::ProductionNetwork, wells)
     members = [Int[] for _ in net.names]
     node = zeros(Int, length(wells))
-    choke = zeros(length(wells))
+    choke = zeros(valtype(net.minimum_choke_drop), length(wells))
     positions = Dict(w => i for (i, w) in enumerate(wells))
     for (name, m) in net.connections
         i = get(positions, name, 0)
         i > 0 || throw(ArgumentError("Unknown producer $name in production network."))
         node[i] = m
-        choke[i] = get(net.minimum_choke_drop, name, 0.0)
+        choke[i] = get(net.minimum_choke_drop, name, zero(eltype(choke)))
         push!(members[m], i)
     end
     foreach(sort!, members)

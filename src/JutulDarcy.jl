@@ -56,7 +56,7 @@ module JutulDarcy
     export BlackOilUnknown
     export BlackOilX
     export TotalSurfaceMassRate, SurfaceComponentRates
-    export WellGroup, ProductionNetwork
+    export WellGroup, ProductionNetwork, FacilitySchedule, WellVFP, VFPBranch
     export DisabledControl
     export Wells
     export TotalMassVelocityMassFractionsFlow
