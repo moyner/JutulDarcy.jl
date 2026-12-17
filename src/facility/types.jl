@@ -1060,13 +1060,14 @@ struct GuideRateSample
     rate::Float64
 end
 
-"""Accepted group exceed event. The well is shut from the next timestep."""
+"""Accepted group shutdown. The measured rate or ratio and limit use SI units."""
 struct GroupWellShutdown
     group::Symbol
     quantity::Symbol
     rate::Float64
     limit::Float64
     time::Float64
+    stop::Bool
 end
 
 mutable struct WellGroupConfiguration{T, O, L}

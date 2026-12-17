@@ -28,8 +28,35 @@ function group_shutdown_rules(shutdown, members, children, parent)
     return rules
 end
 
+is_group_minimum(quantity) = quantity in (:min_orat, :min_grat)
+
+function shutdown_ratio_phases(quantity)
+    quantity == :wct && return (:wrat, :lrat)
+    quantity == :gor && return (:grat, :orat)
+    quantity == :wgr && return (:wrat, :grat)
+    return nothing
+end
+
+function production_ratio(q, reference)
+    q > 0 || return 0.0
+    return reference > 0 ? q/reference : Inf
+end
+
+function shutdown_measurement(model, state, rule)
+    production(q) = -value(advanced_group_rate(model, state, rule.group, q))
+    quantity = rule.quantity
+    phases = shutdown_ratio_phases(quantity)
+    if !isnothing(phases)
+        return production_ratio(production(first(phases)), production(last(phases)))
+    elseif is_group_minimum(quantity)
+        return production(quantity == :min_orat ? :orat : :grat)
+    end
+    return production(quantity)
+end
+
 function worst_group_producer(model, state, rule)
     cfg = state.WellGroupConfiguration
+    phases = shutdown_ratio_phases(rule.quantity)
     best = nothing
     best_score = (-Inf, -Inf)
     for i in rule.wells
@@ -40,12 +67,14 @@ function worst_group_producer(model, state, rule)
         # by a child or an earlier phase. Let this subtree redistribute
         # before acting on the same production a second time.
         haskey(cfg.group_shutdowns, well) && return nothing
-        q = -value(advanced_well_rate(model, state, i, rule.quantity))
+        # GECON compares the same ratio at group and well level. GCONPROD
+        # ranks an offending phase relative to each well's preferred phase.
+        numerator, denominator = isnothing(phases) ?
+            (rule.quantity, cfg.schedule.preferred_rate[i]) : phases
+        q = -value(advanced_well_rate(model, state, i, numerator))
         q > 0 || continue
-        preferred = -value(advanced_well_rate(model, state, i, cfg.schedule.preferred_rate[i]))
-        # Rank by offending production per unit of the well's preferred
-        # product. For equal ratios remove the larger contributor first.
-        score = (preferred > 0 ? q/preferred : Inf, q)
+        reference = -value(advanced_well_rate(model, state, i, denominator))
+        score = (production_ratio(q, reference), q)
         if score > best_score || (score == best_score && isless(well, best))
             best, best_score = well, score
         end
@@ -61,12 +90,21 @@ function Jutul.update_after_step!(storage, domain::WellGroup, model, dt, forces;
     # Commit only on acceptance. The just-solved interval retains its
     # flowing rates and controls. The following interval sees the closure.
     for rule in schedule.shutdown_rules
-        rate = -value(advanced_group_rate(model, state, rule.group, rule.quantity))
-        rate > rule.limit || continue
-        well = worst_group_producer(model, state, rule)
-        isnothing(well) && continue
+        rate = shutdown_measurement(model, state, rule)
         group = domain.group_symbols[rule.group]
-        cfg.group_shutdowns[well] = GroupWellShutdown(group, rule.quantity, rate, rule.limit, time)
+        event(well) = GroupWellShutdown(group, rule.quantity, rate, rule.limit, time,
+            well in schedule.stop_wells)
+        if is_group_minimum(rule.quantity)
+            rate < rule.limit || continue
+            for i in rule.wells
+                well = domain.well_symbols[i]
+                operating_control(cfg, well) isa DisabledControl && continue
+                get!(cfg.group_shutdowns, well, event(well))
+            end
+        elseif rate > rule.limit
+            well = worst_group_producer(model, state, rule)
+            isnothing(well) || (cfg.group_shutdowns[well] = event(well))
+        end
     end
     return nothing
 end
@@ -79,7 +117,8 @@ function apply_group_shutdowns(wsol, storage, model, forces)
     for key in wsol.facilities
         s, = Jutul.submodel_evaluation_pair(storage, model, key)
         cfg = s.state.WellGroupConfiguration
-        for well in keys(cfg.group_shutdowns)
+        for (well, shutdown) in cfg.group_shutdowns
+            shutdown.stop && continue # STOP permits crossflow. SHUT isolates the well.
             result === forces && (result = copy(forces))
             k = WellMerging.merged_well_key(model, well)
             domain = physical_representation(model[k])

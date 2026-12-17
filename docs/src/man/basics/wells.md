@@ -154,8 +154,18 @@ larger offending rate, then well name. Child groups act first. If a child
 shuts a well, its ancestors wait for the next decision before reassessing
 the redistributed flow.
 
+The advanced facility also accepts numeric `GECON` economic limits. A group
+below its minimum oil or gas rate closes all operating wells in the group
+and its descendants. For maximum water cut, gas/oil ratio and water/gas
+ratio, `WELL` selects the producer with the highest value of that same
+ratio. `NONE` leaves the ratio limits inactive. Nonpositive values disable
+individual limits. A new record replaces the group's previous criteria.
+Connection workovers, plugging, run termination and open-well counts are
+unsupported.
+
 The just-completed report retains its flowing rates. The next interval
-disables both the surface control and the well's perforations. A whole-well
+disables the surface control. The `WELSPECS` automatic shut-in option
+`SHUT` also isolates the perforations, while `STOP` permits crossflow. A whole-well
 `WELOPEN OPEN` or a new open well control can restore the well. Inspect
 `state[:Facility][:WellGroupConfiguration].group_shutdowns` for decisions
 still in effect, including their time, group, rate and limit in SI units.

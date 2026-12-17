@@ -251,6 +251,68 @@ TSTEP
     end
 end
 
+@testset "Economic limits on production groups" begin
+    JD = JutulDarcy
+    @test JD.production_ratio(0.0, 0.0) == 0.0
+    @test JD.production_ratio(1.0, 0.0) == Inf
+    model = (system = ImmiscibleSystem((AqueousPhase(), LiquidPhase(), VaporPhase())),
+        domain = (well_symbols = [:P1, :P2],))
+    producer = ProducerControl(BottomHolePressureTarget(1e7))
+    cfg = JD.WellGroupConfiguration(operating = Dict(:P1 => producer, :P2 => producer), limits = Dict())
+    rates = -[2.0 1.0; 8.0 1.0; 16.0 1.0]
+    state = (WellGroupConfiguration = cfg, SurfacePhaseRates = rates,
+        GroupSurfacePhaseRates = sum(rates; dims = 2))
+    for (quantity, expected, worst) in ((:wct, 3/12, :P2), (:gor, 17/9, :P1), (:wgr, 3/17, :P2))
+        rule = JD.GroupShutdownRule(1, quantity, 0.1, [1, 2])
+        @test JD.shutdown_measurement(model, state, rule) ≈ expected
+        @test JD.worst_group_producer(model, state, rule) == worst
+    end
+
+    data = deck_group_test_data("""
+WELSPECS
+P1 CHILD 6 1 1015 OIL 2* STOP /
+/
+GECON
+PROD 2* 0.1 /
+/
+WCONPROD
+P1 OPEN ORAT 86.4 4* 100 /
+P2 OPEN ORAT 43.2 4* 100 /
+/
+TSTEP
+0.1 /
+GECON
+PROD 150 /
+/
+TSTEP
+2*0.1 /
+GECON
+PROD 2* 0.1 2* WELL /
+/
+WELOPEN
+P1 OPEN /
+/
+TSTEP
+2*0.1 /
+""")
+    case = setup_case_from_data_file(data; advanced_facility = true)
+    states = simulate_facility(case; info_level = -1)
+    configs = [s[:Facility][:WellGroupConfiguration] for s in states]
+    @test isempty(configs[1].group_shutdowns) # NONE ignores the water cut.
+    @test Set(keys(configs[2].group_shutdowns)) == Set([:P1, :P2])
+    for w in (:P1, :P2)
+        event = configs[2].group_shutdowns[w]
+        @test event.quantity == :min_orat
+        @test event.stop == (w == :P1)
+        @test event.rate*86400 ≈ 129.6 rtol = 1e-3
+        @test configs[3].operating_controls[w] isa DisabledControl
+    end
+    @test configs[4].operating_controls[:P1] isa ProducerControl
+    @test configs[4].group_shutdowns[:P1].quantity == :wct
+    @test configs[4].group_shutdowns[:P2].quantity == :min_orat
+    @test configs[5].operating_controls[:P1] isa DisabledControl
+end
+
 @testset "BHP-limited well potentials and group allocation" begin
     data = deck_group_test_data("""
 GCONPROD

@@ -13,7 +13,7 @@ function deck_facility_group_symbols(schedule)
         for record in get(step, "GRUPTREE", [])
             union!(names, Symbol.(record[1:2]))
         end
-        for key in ("WELSPECS", "GCONPROD", "GCONINJE", "GEFAC", "GCONSALE", "GCONSUMP")
+        for key in ("WELSPECS", "GCONPROD", "GCONINJE", "GEFAC", "GCONSALE", "GCONSUMP", "GECON")
             ix = key == "WELSPECS" ? 2 : 1
             for record in get(step, key, [])
                 push!(names, Symbol(record[ix]))
@@ -26,6 +26,25 @@ function deck_facility_group_symbols(schedule)
         end
     end
     return vec([deck_group_symbol(name, stream) for stream in DECK_FACILITY_STREAMS, name in sort!(collect(names))])
+end
+
+function deck_economic_limits(record)
+    name, oil, gas, wct, gor, wgr, action, end_run, max_open = record
+    end_run == "NO" || throw(ArgumentError("GECON END_RUN=$end_run for $name is unsupported."))
+    max_open == 0 || throw(ArgumentError("GECON MAX_OPEN_WELLS for $name is unsupported."))
+    limits = FacilityGroupLimit[]
+    # Minimum production always closes the group. WORKOVER only applies
+    # to ratio limits. A replacement record may disable all criteria.
+    oil > 0 && push!(limits, FacilityGroupLimit(:min_orat, oil))
+    gas > 0 && push!(limits, FacilityGroupLimit(:min_grat, gas))
+    if action == "WELL"
+        for (quantity, limit) in ((:wct, wct), (:gor, gor), (:wgr, wgr))
+            limit > 0 && push!(limits, FacilityGroupLimit(quantity, limit))
+        end
+    elseif action != "NONE"
+        throw(ArgumentError("GECON workover $action for $name is unsupported."))
+    end
+    return limits
 end
 
 function deck_production_limits(record)
@@ -158,6 +177,8 @@ function parse_facility_schedules(model, data; group_shutdown_interval = :report
     factors = Dict{Symbol, Float64}()
     streams = Dict{Symbol, Symbol}()
     production = Dict{Symbol, Any}()
+    economics = Dict{Int, Vector{FacilityGroupLimit}}()
+    stop_wells = Set{Symbol}()
     injection = Dict{Symbol, Any}()
     sales = Dict{Symbol, Vector{Any}}()
     consumption = Dict{Int, Tuple{Float64, Float64}}()
@@ -201,6 +222,8 @@ function parse_facility_schedules(model, data; group_shutdown_interval = :report
         for rec in get(step, "WELSPECS", [])
             membership[Symbol(rec[1])] = Symbol(rec[2])
             preferred[Symbol(rec[1])] = rec[6]
+            well = Symbol(rec[1])
+            rec[9] == "STOP" ? push!(stop_wells, well) : delete!(stop_wells, well)
         end
         for rec in get(step, "GEFAC", [])
             0 < rec[2] <= 1 || throw(ArgumentError("GEFAC for $(rec[1]) must be in (0, 1]."))
@@ -208,6 +231,10 @@ function parse_facility_schedules(model, data; group_shutdown_interval = :report
         end
         for rec in get(step, "GCONPROD", [])
             production[deck_group_symbol(rec[1], DECK_PRODUCTION)] = deck_production_limits(rec)
+        end
+        for rec in get(step, "GECON", [])
+            g = positions[deck_group_symbol(rec[1], DECK_PRODUCTION)]
+            economics[g] = deck_economic_limits(rec)
         end
         for rec in get(step, "GCONINJE", [])
             id = deck_group_symbol(rec[1], deck_injection_stream(rec[2]))
@@ -308,6 +335,9 @@ function parse_facility_schedules(model, data; group_shutdown_interval = :report
         end
         shutdown = Tuple{Int, FacilityGroupLimit}[]
         for (g, key) in enumerate(domain.group_symbols)
+            if haskey(economics, g)
+                append!(shutdown, ((g, limit) for limit in economics[g]))
+            end
             entry = get(production, key, nothing)
             isnothing(entry) && continue
             parent = physical_parent[g]
@@ -370,7 +400,17 @@ function parse_facility_schedules(model, data; group_shutdown_interval = :report
                 vfp[w] = WellVFP(table, lift, depth[w], dp, scale, limit)
             end
         end
-        rules = group_shutdown_rules(shutdown, members, children, physical_parent)
+        # A minimum-rate breach closes the entire physical group, including
+        # injectors whose balances belong to a different stream.
+        shutdown_members = members
+        if any(pair -> is_group_minimum(last(pair).quantity), shutdown)
+            shutdown_members = [Int[] for _ in 1:ng]
+            for (w, name) in enumerate(domain.well_symbols)
+                g = positions[deck_group_symbol(membership[name], DECK_PRODUCTION)]
+                push!(shutdown_members[g], w)
+            end
+        end
+        rules = group_shutdown_rules(shutdown, shutdown_members, children, physical_parent)
         preferred_rate = map(domain.well_symbols) do name
             phase = preferred[name]
             phase == "GAS" ? :grat : phase in ("WAT", "WATER") ? :wrat : :orat
@@ -378,7 +418,7 @@ function parse_facility_schedules(model, data; group_shutdown_interval = :report
         push!(out, FacilitySchedule(members, children, efficiency, well_group_efficiency,
             control_parent, group_limits, group_guide,
             well_group, well_basis, well_guide, well_guide_scale, vfp, guide_formula,
-            rules, preferred_rate, open_wells, step_index, group_shutdown_interval))
+            rules, preferred_rate, open_wells, copy(stop_wells), step_index, group_shutdown_interval))
     end
     facility_schedule_stencils!(domain, out)
     return out

@@ -46,6 +46,7 @@ struct FacilitySchedule <: AbstractFacilitySchedule
     shutdown_rules::Vector{GroupShutdownRule}
     preferred_rate::Vector{Symbol}
     open_wells::Set{Symbol}
+    stop_wells::Set{Symbol}
     step::Int
     shutdown_interval::Symbol
 end

@@ -9,6 +9,8 @@ using Jutul: JutulCase
 using Statistics
 
 const FACILITY_REFERENCE_CASES = [
+    "gecon/GECON-01",
+    "gecon/GECON-02",
     "gconinje/GCONINJE-01",
     "gconinje/GCONINJE-02",
     "gconinje/GCONINJE-03",
@@ -115,6 +117,33 @@ function compare_facility_summary(case, states, reference; check_producers = fal
     if check_producers
         producers == 5 || error("Expected five GCONPROD producer series, found $producers.")
         println("Verified production status for $producers wells on all reports.")
+    end
+end
+
+function verify_economic_shutdowns(case, states, reference)
+    # Compare the gas producers lost in GECON-02 in order. Report the
+    # decision times separately since the simulated water breakthrough
+    # can move a ratio violation across a report boundary.
+    time = reference["TIME"].seconds
+    expected = Pair{Symbol, Float64}[]
+    for (name, series) in reference["VALUES"]["WELLS"]
+        rates = series["WGPR"]
+        first(rates) > 0 || continue
+        i = findfirst(iszero, rates)
+        isnothing(i) || push!(expected, Symbol(name) => time[i-1])
+    end
+    actual = [w => event.time for (w, event) in last(states)[:Facility][:WellGroupConfiguration].group_shutdowns]
+    sort!(expected; by = last)
+    sort!(actual; by = last)
+    !isempty(expected) && first.(actual) == first.(expected) ||
+        error("Unexpected GECON shutdowns $actual, expected $expected.")
+    for ((well, t), (_, reference_t)) in zip(actual, expected)
+        println("$well shutdown on day $(t/86400), OPM last flowing day $(reference_t/86400).")
+        for (s, day) in zip(states, cumsum(case.dt))
+            cfg = s[:Facility][:WellGroupConfiguration]
+            (cfg.operating_controls[well] isa DisabledControl) == (day > t + 1) ||
+                error("Unexpected operating status for $well on day $(day/86400).")
+        end
     end
 end
 
@@ -245,6 +274,7 @@ function validate_facility_decks(root, paths; verify_vfp = false, reference_step
             verify_final_gas_sales(case, states)
             verify_vfp && verify_vfp_reports(case, states)
             if !isnothing(reference)
+                name == "GECON-02" && verify_economic_shutdowns(case, states, reference)
                 compare_facility_summary(case, states, reference; check_producers)
             else
                 println("This checkout has no reference summary.")

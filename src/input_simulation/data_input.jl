@@ -47,6 +47,8 @@ rates for each production and injection group. Their indices follow
 to exercise these controls with the reservoir state held fixed.
 For a secondary surface limit with a `WELL` exceed action, the advanced
 facility shuts the worst offending producer from the following interval.
+It also evaluates `GECON` minimum oil and gas rates and ratio limits with
+the `WELL` or `NONE` action at those same decision points.
 
 The default facility handles flat surface-rate `GCONPROD` and `GCONINJE`
 allocation groups with individual well limits and `GRUPTREE` ancestor lookup.
@@ -2229,7 +2231,7 @@ function parse_control_steps(runspec, props, schedule, sys; advanced_facility = 
             elseif key == "TUNING"
                 # Initial settings are applied in setup_reservoir_simulator.
             elseif key in skip || key in ("GRUPTREE", "GCONPROD", "GCONINJE", "WGRUPCON") ||
-                    (advanced_facility && key in ("VFPPROD", "VFPINJ", "WVFPDP", "GEFAC", "GUIDERAT", "GCONSALE", "GCONSUMP"))
+                    (advanced_facility && key in ("VFPPROD", "VFPINJ", "WVFPDP", "GEFAC", "GUIDERAT", "GCONSALE", "GCONSUMP", "GECON"))
                 # Already handled
             elseif key == "WSEGVALV"
                 for rec in kword
