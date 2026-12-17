@@ -101,18 +101,7 @@ function write_nested_wells(io)
     println(io, "/")
 end
 
-"""
-    write_nested_facility_deck(io, scenario)
-
-Write a complete metric deck for an 18-well facility. Use `:allocation` for
-changing group limits and routing, `:lift` for tubing pressure and lift changes,
-`:sales` for fuel and net sales constraints, or `:reinjection` for cross-group
-gas reinjection and water voidage replacement. Alternatively pass the
-schedule text to follow the well controls.
-The tables use representative well depths, flow ranges and multiphase pressure
-losses so the decks can also run without an external reference checkout.
-"""
-function write_nested_facility_deck(io, scenario)
+function write_facility_reservoir(io)
     println(io, """
 RUNSPEC
 METRIC
@@ -180,8 +169,23 @@ SWAT
 SGAS
 0.07 0.04 0.03 0.055 0.09 0.05 0.035 0.08 0.025 0.11 0.04 0.08 0.06 0.04 0.045 0.07 0.095 0.054 /
 SCHEDULE
-GRUPTREE
 """)
+end
+
+"""
+    write_nested_facility_deck(io, scenario)
+
+Write a complete metric deck for an 18-well facility. Use `:allocation` for
+changing group limits and routing, `:lift` for tubing pressure and lift changes,
+`:sales` for fuel and net sales constraints, or `:reinjection` for cross-group
+gas reinjection and water voidage replacement. Alternatively pass the
+schedule text to follow the well controls.
+The tables use representative well depths, flow ranges and multiphase pressure
+losses so the decks can also run without an external reference checkout.
+"""
+function write_nested_facility_deck(io, scenario)
+    write_facility_reservoir(io)
+    println(io, "GRUPTREE")
     for (child, parent) in NESTED_GROUP_PARENTS
         println(io, "$child $parent /")
     end

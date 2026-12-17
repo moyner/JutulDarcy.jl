@@ -34,6 +34,7 @@ function Jutul.update_before_step_multimodel_backend!(
     cfg = storage.state.WellGroupConfiguration
     if model.domain.advanced
         schedule = forces.facility_schedule
+        isnothing(model.domain.network) || check_network_controls(model.domain, forces.control, schedule)
         # Separate operational decisions from adaptive timestep cuts.
         report_dt = recorder.recorder.dt
         elapsed = Jutul.recorder_current_time(recorder, :local) + dt

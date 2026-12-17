@@ -493,7 +493,7 @@ function advanced_well_control_equation(ctrl, cond, well, model, state)
         rate_excess = rate_limit_excess(direction*advanced_well_rate(model, state, i, :resv), direction*target.value)
     elseif target isa TubingHeadPressureTarget
         isnothing(vfp) && throw(ArgumentError("THP control for $well requires a VFP table."))
-        pressure_excess = vfp_pressure_excess(vfp, target.value, cond, state, model, direction)
+        # The tubing target and the network bound are combined below.
     else
         v = well_target_value(ctrl, target, cond, well, model, state)
         t = get_control_target_value(ctrl, target, cond, well, model, state)
@@ -513,9 +513,12 @@ function advanced_well_control_equation(ctrl, cond, well, model, state)
         end
     end
     if !isnothing(schedule)
-        if !isnothing(vfp) && isfinite(vfp.thp_limit) && !(target isa TubingHeadPressureTarget)
-            pressure_excess = facility_max(pressure_excess,
-                vfp_pressure_excess(vfp, vfp.thp_limit, cond, state, model, direction))
+        if !isnothing(vfp)
+            thp = facility_thp_limit(vfp, ctrl, model.domain.network, state, i)
+            if isfinite(value(thp))
+                pressure_excess = facility_max(pressure_excess,
+                    vfp_pressure_excess(vfp, thp, cond, state, model, direction))
+            end
         end
         g = schedule.well_group[i]
         if g != 0

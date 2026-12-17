@@ -24,6 +24,7 @@ mutable struct WellGroup <: WellControllerDomain
     use_potentials::Dict{Symbol, Bool}
     group_symbols::Vector{Symbol}
     advanced::Bool
+    network::Union{Nothing, ManifoldConnections}
     group_well_stencils::Vector{Vector{Int}}
     child_stencils::Vector{Vector{Int}}
     allocation_stencils::Vector{Vector{Int}}
@@ -43,6 +44,7 @@ function WellGroup(wells::Vector{Symbol};
         use_potentials = Dict{Symbol, Bool}(),
         group_symbols = sort!(collect(keys(groups))),
         advanced = false,
+        production_network = nothing,
         can_shut_wells = true,
         can_shut_injectors = can_shut_wells,
         can_shut_producers = can_shut_wells
@@ -69,8 +71,10 @@ function WellGroup(wells::Vector{Symbol};
     child_stencils = [Int[] for g in group_symbols]
     allocation_stencils = [Int[] for g in group_symbols]
     well_group_stencils = [Int[] for w in wells]
+    network = isnothing(production_network) ? nothing : ManifoldConnections(production_network, wells)
+    !advanced && !isnothing(network) && throw(ArgumentError("A production network requires the advanced facility."))
     return WellGroup(wells, can_shut_producers, can_shut_injectors, well_to_group,
-        group_to_wells, group_to_well_numbers, group_use_potentials, group_symbols, advanced,
+        group_to_wells, group_to_well_numbers, group_use_potentials, group_symbols, advanced, network,
         group_well_stencils, child_stencils, allocation_stencils, well_group_stencils)
 end
 

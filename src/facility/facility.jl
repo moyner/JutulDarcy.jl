@@ -10,9 +10,11 @@ const MIN_INITIAL_WELL_RATE = 1e-12
 Well variables - entities that we have exactly one of per well (and usually relates to the surface connection)
 """
 
+include("network_types.jl")
 include("types.jl")
 include("wells/wells.jl")
 include("controls.jl")
+include("production_network.jl")
 include("wellgroups.jl")
 include("vfp.jl")
 include("advanced_facility.jl")

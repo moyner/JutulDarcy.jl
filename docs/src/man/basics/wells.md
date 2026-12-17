@@ -124,7 +124,8 @@ rate exchanged with the reservoir.
 #### Unknowns and equations
 
 For an isothermal system with `nc` components and `np` phases, the facility
-adds `nc + np + 4` unknowns per well and `nc + np + 2` per group stream.
+adds `nc + np + 4` unknowns per well, `nc + np + 2` per group stream,
+and `np + 1` per hydraulic node when a production network is present.
 Each has a residual in the same Newton system. These counts exclude the
 reservoir and the wellbore model. Holding the reservoir fixed retains
 the wellbore and facility equations.
@@ -139,6 +140,8 @@ the wellbore and facility equations.
 | `TubingHeadPressure` | Match the VFP solution for the current BHP and rates, or BHP for wells without a table. |
 | `GroupSurfaceComponentRates`, `GroupSurfacePhaseRates`, `GroupReservoirRates` | Balance direct wells and immediate children in each rate basis. |
 | `GroupRateMultiplier` | Inherit the parent's allocation unless a local constraint curtails it. |
+| `ManifoldSurfacePhaseRates` | Balance the current phase flows entering each line. |
+| `ManifoldPressure` | Add the line pressure drop to the downstream pressure. |
 
 For single-phase, immiscible and black-oil producers the surface relation
 is `q_phase = q_component / reference_density`. This retains a finite
@@ -192,6 +195,61 @@ gas producers to guarantee a minimum sale. For `VREP`, the make-up
 volume is refreshed between iterations after subtracting injection by
 the other streams. The audit reconstructs that target from the final
 rates. It also checks whether a bound explains zero flow in an open well.
+
+#### Subsea gathering network
+
+Use `production_network` to connect producers to a common separator. In
+this example the two templates share a riser. Each line has a static head
+in bar and a quadratic loss based on the volumetric rate at its outlet.
+The illustrative law assumes water, oil and gas in that order and ideal
+gas expansion at fixed temperature.
+
+```julia
+function line(head, friction)
+    return function (p, rates)
+        water, oil, gas = rates
+        q = water + oil + gas*1e5/p
+        return 1e5*(head + friction*q*abs(q))
+    end
+end
+
+nodes = [
+    (name = :East, outlet = :Riser, wells = [:P1, :P2], pressure_drop = line(3, 300)),
+    (name = :West, outlet = :Riser, wells = [:P3, :P4], pressure_drop = line(4, 350)),
+    (name = :Riser, outlet = nothing, wells = Symbol[], pressure_drop = line(18, 65))
+]
+net = ProductionNetwork(25e5, nodes; minimum_choke_drop = Dict(:P1 => 5e5))
+case = setup_case_from_data_file("FIELD.DATA"; advanced_facility = true,
+    production_network = net)
+states = simulate_facility(case)
+p = last(states)[:Facility][:ManifoldPressure] # Pa in input node order
+```
+
+Each node has one outlet. A line to `nothing` ends at the fixed separator
+pressure. Different branches can merge, and well membership is independent
+of the allocation groups. The topology is fixed for the simulation. Each
+open connected well must be a producer with a VFP table.
+
+At node `i`, the solver sums positive incoming phase rates from wells and
+child lines to obtain `qᵢ`. It imposes `pᵢ = p_out + pressure_drop(p_out, qᵢ)`.
+The callback receives Pa and a tuple of surface rates in m³/s in model
+phase order. It must accept dual numbers and remain defined at zero flow.
+A shut branch retains any specified static head. The model assumes steady
+transport through each line with no line storage or phase conversion.
+
+The minimum flowing THP is the larger of the well's prescribed bound and
+the local manifold pressure plus the minimum choke drop. A rate control
+can require additional choking. The Newton system differentiates the VFP
+control with respect to manifold pressure and the line equations with
+respect to current pressure and rates. Only the initial guess uses the
+previous network pressure. The BHP potential solve isolates the wells
+from the network. When a shut producer reopens, the solver estimates the
+zero-flow pressure from the open connections, weighted by well index and
+phase mobility. This estimate initializes the VFP solve. Wellbore storage
+continues to evolve even when reservoir conditions are fixed.
+
+The audit reconstructs all line rates from wells and
+propagates pressure from the separator to check each node and flowing THP.
 
 #### Conditional schedule changes with `ACTIONX`
 
@@ -337,6 +395,22 @@ splitting an edge into several stages with the same overall efficiency
 preserves well rates and pressures. These links represent group accounting
 and allocation. They do not impose a pipeline pressure-drop equation.
 
+The four-well case in `test/subsea_network.jl` follows the two-template
+layout described by [Bieker et al.](https://torarnj.folk.ntnu.no/AIChE-paper.pdf).
+It uses synthetic VFP tables and hydraulic coefficients. It tests changes
+in backpressure across templates, throttling, reopening and branch isolation.
+One variant imposes a shared oil cap on two producers on opposite templates.
+
+The well controls CI job also runs `test/unisim_ih.jl` on the
+[UNICAMP UNISIM-I-H OPM Flow release](https://www.unisim.cepetro.unicamp.br/benchmarks/en/unisim-i/unisim-i-h).
+For local runs set `JUTULDARCY_UNISIM_IH` to `download` or the path to the
+original ZIP. The test verifies its SHA-256 digest. Set
+`JUTULDARCY_TEST_TAGS=unisim` to select just this test with `Pkg.test()`.
+The source deck ends with shut wells. A four-day synthetic schedule tests
+platform liquid limits and water voidage replacement. When production
+outstrips injection capacity, the test requires a binding pressure or rate
+limit at every injector. Both cases run with fixed and evolving reservoirs.
+
 The external deck runner `test/validate_opm_facility.jl` runs this check
 after every simulation. Add `--compare` to print differences from reference
 summaries. Reference differences do not determine whether constraints pass.
@@ -382,6 +456,7 @@ steps never select a well. The fixed-reservoir solver uses one solve per
 report and therefore gives both options the same decision times.
 
 ```@docs
+ProductionNetwork
 simulate_facility
 validate_facility_constraints
 JutulDarcy.WellPotential

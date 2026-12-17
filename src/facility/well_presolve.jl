@@ -159,9 +159,45 @@ function potential_control(cfg, well)
     return haskey(cfg.group_shutdowns, well) ? DisabledControl() : cfg.requested_controls[well]
 end
 
+# A closed well can retain its last flowing BHP when its perforations are
+# isolated. Estimate the zero-flow intercept of the inflow curve from the
+# current open connections. Hold mobilities and the well pressure profile
+# fixed, then solve for the common pressure shift giving zero net inflow.
+function estimate_shut_bhp(storage, model, forces, well, fallback)
+    key = WellMerging.merged_well_key(model, well)
+    wstorage, wmodel = Jutul.submodel_evaluation_pair(storage, model, key)
+    rstorage, = Jutul.submodel_evaluation_pair(storage, model, :Reservoir)
+    ws, rs = wstorage.state, rstorage.state
+    haskey(rs, :PhaseMobilities) || return fallback
+    domain = physical_representation(wmodel)
+    top = WellMerging.well_top_node(domain, well)
+    p_top = value(ws.Pressure[top])
+    mask = isnothing(forces[key]) ? nothing : get(forces[key], :mask, nothing)
+    weighted_pressure = productivity = 0.0
+    for j in WellMerging.well_perforations(domain, well)
+        wi = value(ws.WellIndices[j])
+        isnothing(mask) || (wi *= value(mask.values[j]))
+        wi > 0 || continue
+        c = domain.perforations.reservoir[j]
+        k = domain.perforations.self[j]
+        p = value(rs.Pressure[c]) - (value(ws.Pressure[k]) - p_top)
+        for ph in axes(rs.PhaseMobilities, 1)
+            weight = wi*value(rs.PhaseMobilities[ph, c])
+            head = if haskey(ws, :ConnectionPressureDrop)
+                value(ws.ConnectionPressureDrop[j])
+            else
+                value(rs.PhaseMassDensities[ph, c])*value(ws.PerforationGravityDifference[j])
+            end
+            weighted_pressure += weight*(p - head)
+            productivity += weight
+        end
+    end
+    return productivity > 0 ? weighted_pressure/productivity : fallback
+end
+
 function update_well_potentials!(wsol, storage, model, dt, forces, config, executor)
     selected = Tuple{Symbol, Int, Symbol}[]
-    vfp_starts = Dict{Tuple{Symbol, Int}, NamedTuple{(:bhp, :flow), Tuple{Float64, Float64}}}()
+    vfp_starts = Dict{Tuple{Symbol, Int}, NamedTuple{(:bhp, :flow, :thp), NTuple{3, Float64}}}()
     vfp_guesses = NamedTuple[]
     saved = Dict{Symbol, Any}()
     for key in wsol.facilities
@@ -181,14 +217,26 @@ function update_well_potentials!(wsol, storage, model, dt, forces, config, execu
             basis = potential_basis(facility, state, i, well)
             schedule = cfg.schedule
             vfp = isnothing(schedule) ? nothing : schedule.vfp[i]
-            if !isnothing(vfp) && isfinite(vfp.thp_limit) && !is_zero_rate_control(ctrl)
+            thp = isnothing(vfp) ? Inf : value(facility_thp_limit(vfp, ctrl, facility.domain.network, state, i))
+            if isfinite(thp) && !is_zero_rate_control(ctrl)
                 cond = FacilityVariablesForWell(facility, state, i; drop_ad = true)
                 direction = ctrl isa ProducerControl ? -1 : 1
+                # A previously throttled producer can be far from the new
+                # operating branch when the rate cap changes. Use the accepted
+                # network pressure only as an initial estimate. The operating
+                # equations always evaluate the live manifold pressure.
+                prior = substorage.state0.WellGroupConfiguration
+                changed = !isnothing(network_thp(facility.domain.network, state, i)) &&
+                    ctrl.target != prior.requested_controls[well].target
                 if abs(cond.total_mass_rate) < VFP_MIN_FLOWING_MASS_RATE
-                    vfp_starts[(key, i)] = (bhp = cond.bottom_hole_pressure, flow = 0.0)
-                elseif value(vfp_pressure_excess(vfp, vfp.thp_limit, cond, state, facility, direction)) > 1e-3
+                    bhp = cond.bottom_hole_pressure
+                    if ctrl isa ProducerControl && prior.operating_controls[well] isa DisabledControl
+                        bhp = estimate_shut_bhp(storage, model, forces, well, bhp)
+                    end
+                    vfp_starts[(key, i)] = (bhp = bhp, flow = 0.0, thp = thp)
+                elseif changed || value(vfp_pressure_excess(vfp, thp, cond, state, facility, direction)) > 1e-3
                     flow = vfp_flow(vfp.table, cond.surface_aqueous_rate, cond.surface_liquid_rate, cond.surface_vapor_rate)
-                    vfp_starts[(key, i)] = (bhp = cond.bottom_hole_pressure, flow)
+                    vfp_starts[(key, i)] = (bhp = cond.bottom_hole_pressure, flow = flow, thp = thp)
                 end
             end
             if !isnothing(basis)
@@ -269,15 +317,15 @@ function update_well_potentials!(wsol, storage, model, dt, forces, config, execu
                     capacity = vfp_flow(vfp.table, cond.surface_aqueous_rate, cond.surface_liquid_rate, cond.surface_vapor_rate)
                     shut_bhp = vfp_shut_pressure(previous, cond.bottom_hole_pressure, capacity, direction)
                     isnothing(shut_bhp) && continue
-                    fraction = vfp_flow_fraction(vfp, vfp.thp_limit,
+                    fraction = vfp_flow_fraction(vfp, previous.thp,
                         cond.surface_aqueous_rate, cond.surface_liquid_rate, cond.surface_vapor_rate,
                         density, shut_bhp, cond.bottom_hole_pressure, direction)
                     if fraction > 0 || previous.flow > 0
                         bhp = shut_bhp + fraction*(cond.bottom_hole_pressure - shut_bhp)
                         phase = fraction.*value.(state.SurfacePhaseRates[:, i])
                         component = fraction.*value.(state.SurfaceComponentRates[:, i])
-                        push!(vfp_guesses, (; key, i, well, bhp, start = previous.bhp, phase, component,
-                            mass = fraction*cond.total_mass_rate, volume = fraction*qv, thp = vfp.thp_limit))
+                        push!(vfp_guesses, (; key, i, well, bhp, phase, component,
+                            mass = fraction*cond.total_mass_rate, volume = fraction*qv, thp = previous.thp))
                     end
                 end
             end
@@ -309,7 +357,7 @@ function update_well_potentials!(wsol, storage, model, dt, forces, config, execu
 end
 
 function seed_vfp_solution!(storage, model, guess)
-    (; key, i, well, bhp, start, thp, phase, component, mass, volume) = guess
+    (; key, i, well, bhp, thp, phase, component, mass, volume) = guess
     substorage, = Jutul.submodel_evaluation_pair(storage, model, key)
     state = substorage.state
     for (k, v) in ((:BottomHolePressure, bhp), (:TubingHeadPressure, thp),
@@ -324,6 +372,7 @@ function seed_vfp_solution!(storage, model, guess)
     if WellMerging.merged_well_key(model, well) == well
         wstorage, = Jutul.submodel_evaluation_pair(storage, model, well)
         pressure = wstorage.state.Pressure
+        start = value(first(pressure))
         for j in eachindex(pressure)
             p = max(value(pressure[j]) + bhp - start, DEFAULT_MINIMUM_PRESSURE)
             pressure[j] = Jutul.replace_value(pressure[j], p)

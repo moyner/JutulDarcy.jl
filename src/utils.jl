@@ -564,6 +564,7 @@ function setup_reservoir_model(reservoir::DataDomain, system::JutulSystem;
         groups = missing,
         advanced_facility::Bool = false,
         facility_group_symbols = nothing,
+        production_network = nothing,
         well_groups::Dict{Symbol, Vector{Symbol}} = Dict{Symbol, Vector{Symbol}}(),
         group_use_potentials::Dict{Symbol, Bool} = Dict{Symbol, Bool}()
     )
@@ -670,6 +671,9 @@ function setup_reservoir_model(reservoir::DataDomain, system::JutulSystem;
     if isnothing(facility_system)
         facility_system = FacilitySystem(system)
     end
+    if !isnothing(production_network) && (!advanced_facility || isempty(wells))
+        throw(ArgumentError("A production network needs wells and advanced_facility = true."))
+    end
     if split_wells && (advanced_facility || !isempty(well_groups))
         error("Split wells is enabled but well groups are defined. This combination is not supported.")
     end
@@ -749,7 +753,8 @@ function setup_reservoir_model(reservoir::DataDomain, system::JutulSystem;
                 groups = well_groups,
                 use_potentials = group_use_potentials,
                 group_symbols = isnothing(facility_group_symbols) ? sort!(collect(keys(well_groups))) : facility_group_symbols,
-                advanced = advanced_facility
+                advanced = advanced_facility,
+                production_network = production_network
             )
             F = SimulationModel(wg, facility_system, context = context, data_domain = DataDomain(wg))
             if thermal

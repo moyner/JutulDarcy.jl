@@ -176,6 +176,9 @@ function Jutul.update_equation_in_entity!(v, i, state, state0, eq::ControlEquati
     end
     if wcontroller.advanced
         eq_val += 0*state.TubingHeadPressure[i] + 0*state.WellReservoirVolumeRate[i]
+        # Register the pressure dependency even when the well starts shut.
+        p = network_thp(wcontroller.network, state, i)
+        isnothing(p) || (eq_val += 0*p)
         for g in facility_well_group_stencil(model, i)
             eq_val += 0*state.GroupRateMultiplier[g]
         end
@@ -266,6 +269,10 @@ function select_primary_variables!(S, system::FacilitySystem, model::FacilityMod
     if model.domain.advanced
         S[:WellReservoirVolumeRate] = WellReservoirVolumeRate()
         S[:TubingHeadPressure] = TubingHeadPressure()
+        if !isnothing(model.domain.network)
+            S[:ManifoldPressure] = ManifoldPressure()
+            S[:ManifoldSurfacePhaseRates] = ManifoldSurfacePhaseRates()
+        end
     end
     if !isempty(model.domain.group_symbols)
         S[:GroupSurfaceComponentRates] = GroupSurfaceRates{:component}()
@@ -306,6 +313,10 @@ function select_equations!(eqs, system::FacilitySystem, model::FacilityModel)
     if model.domain.advanced
         eqs[:well_reservoir_volume_rate] = WellReservoirVolumeRateEquation()
         eqs[:tubing_head_pressure] = TubingHeadPressureEquation()
+        if !isnothing(model.domain.network)
+            eqs[:manifold_pressure] = ManifoldPressureEquation()
+            eqs[:manifold_phase_balance] = ManifoldPhaseBalance()
+        end
     end
     if !isempty(model.domain.group_symbols)
         eqs[:group_component_balance] = GroupRateBalance{:component}()

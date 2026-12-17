@@ -66,7 +66,8 @@ function validate_facility_constraints(case::JutulCase, states::AbstractVector;
             end
         end
         schedule = force.facility_schedule
-        audit_well_constraints!(ctx, model, f, force, previous)
+        pressures = isnothing(model.domain.network) ? nothing : audit_manifolds!(ctx, model, f)
+        audit_well_constraints!(ctx, model, f, force, previous, pressures)
         if !isnothing(schedule)
             totals = audit_group_balances!(ctx, model, f, force)
             audit_group_limits!(ctx, model, f, schedule, totals)
@@ -189,7 +190,7 @@ function audit_action_history!(ctx, program, step, action, prior)
     end
 end
 
-function audit_well_constraints!(ctx, model, f, force, previous)
+function audit_well_constraints!(ctx, model, f, force, previous, pressures)
     cfg = f.WellGroupConfiguration
     schedule = force.facility_schedule
     for (i, well) in enumerate(model.domain.well_symbols)
@@ -257,8 +258,14 @@ function audit_well_constraints!(ctx, model, f, force, previous)
                 throw(ArgumentError("Unsupported facility constraint $key on $well at report $(ctx.step)."))
             end
         end
+        net = model.domain.network
+        connected = !isnothing(net) && net.node[i] != 0
         if !isnothing(vfp) && flowing
             thp = f.TubingHeadPressure[i]
+            if connected
+                active |= audit_bound!(ctx, well, :backpressure, thp, :min,
+                    pressures[net.node[i]] + net.choke[i], :pressure)
+            end
             if isfinite(vfp.thp_limit) && requested != :thp
                 active |= audit_bound!(ctx, well, :thp, thp, pressure_bound, vfp.thp_limit, :pressure)
             end
@@ -286,6 +293,10 @@ function audit_well_constraints!(ctx, model, f, force, previous)
             margin = isnothing(bound) ? -Inf : direction*(bhp - bound)
             if !isnothing(vfp)
                 thp = requested == :thp ? target.value : vfp.thp_limit
+                if connected
+                    p = pressures[net.node[i]] + net.choke[i]
+                    thp = isfinite(thp) ? max(thp, p) : p
+                end
                 if isfinite(thp)
                     cond = FacilityVariablesForWell(model, f, i)
                     rho = vfp_mixture_density(cond, f.WellReservoirVolumeRate[i], model.system.multiphase)

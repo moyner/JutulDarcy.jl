@@ -72,6 +72,15 @@ function vfp_mixture_density(cond, volume_rate, system)
     return maximum(reference_densities(system))
 end
 
+# Evaluate the well curve at the limiting THP. Keep the manifold pressure
+# dual here so that changes of downstream pressure enter the control row.
+function facility_thp_limit(vfp, ctrl, network, state, i)
+    limit = ctrl.target isa TubingHeadPressureTarget ? ctrl.target.value : vfp.thp_limit
+    p = network_thp(network, state, i)
+    isnothing(p) && return limit
+    return isfinite(limit) ? facility_max(p, limit) : p
+end
+
 function vfp_pressure_excess(vfp, thp_limit, cond, state, model, direction)
     density = vfp_mixture_density(cond, state.WellReservoirVolumeRate[cond.idx], model.system.multiphase)
     # Apply the tubing-head constraint on the BHP/flow curve at the
@@ -145,7 +154,7 @@ retains derivatives with respect to BHP and the rates. A unit-slope extension
 handles a single THP row and gives a finite continuation when a completely
 flat or folded curve has no root.
 """
-function vfp_thp(vfp::WellVFP, bhp, qw, qo, qg, density, previous; direction = 0)
+function vfp_thp(vfp::WellVFP, bhp, qw, qo, qg, density, previous; direction = 0, limit = vfp.thp_limit)
     at_thp = vfp_curve(vfp, qw, qo, qg)
     axis = vfp.table.thp
     target = bhp - vfp.pressure_offset - vfp_datum_correction(vfp, density)
@@ -153,7 +162,6 @@ function vfp_thp(vfp::WellVFP, bhp, qw, qo, qg, density, previous; direction = 0
     p = pressure(1)
     closest = axis[1] + target - p
     closest_root = closest
-    limit = vfp.thp_limit
     bounded = direction != 0 && isfinite(limit)
     function score(root)
         violation = bounded ? max(0.0, direction*(value(root) - limit)) : 0.0
@@ -205,13 +213,14 @@ function Jutul.update_equation_in_entity!(out, i, state, state0, eq::TubingHeadP
         reference = zero(bhp)
     else
         cond = FacilityVariablesForWell(model, state, i)
+        limit = value(facility_thp_limit(vfp, ctrl, model.domain.network, state, i))
         previous = value(state0.TubingHeadPressure[i])
         if previous <= 0
-            previous = isfinite(vfp.thp_limit) ? vfp.thp_limit : first(vfp.table.thp)
+            previous = isfinite(limit) ? limit : first(vfp.table.thp)
         end
         density = vfp_mixture_density(cond, state.WellReservoirVolumeRate[i], model.system.multiphase)
         reference = vfp_thp(vfp, bhp, cond.surface_aqueous_rate, cond.surface_liquid_rate,
-            cond.surface_vapor_rate, density, previous; direction = ctrl isa ProducerControl ? -1 : 1)
+            cond.surface_vapor_rate, density, previous; limit, direction = ctrl isa ProducerControl ? -1 : 1)
     end
     out[1] = (thp - reference)/si_unit(:bar) + 0*state.SurfacePhaseRates[1, i] +
         0*state.WellReservoirVolumeRate[i] + 0*state.TotalSurfaceMassRate[i]
