@@ -2,8 +2,10 @@
 # julia --project test/validate_opm_facility.jl /path/to/opm-tests
 # Append --nested-vfp to run the nested MODEL02 cases with a VFP residual check.
 # Append --all-groups to run every GRUPCNTL deck in the checkout.
+# Append --gconprod-steps to replay the four GCONPROD decks at OPM summary times.
 # To select other cases, append paths relative to the checkout without ".DATA".
 using GeoEnergyIO, JutulDarcy
+using Jutul: JutulCase
 using Statistics
 
 const FACILITY_REFERENCE_CASES = [
@@ -39,7 +41,7 @@ const FACILITY_SUMMARY_RATES = (
     ("VIR", :resv, :INJECTION)
 )
 
-function compare_facility_summary(case, states, reference)
+function compare_facility_summary(case, states, reference; check_producers = false)
     day = 86400.0
     model = case.model[:Facility]
     groups = model.domain.group_symbols
@@ -48,6 +50,10 @@ function compare_facility_summary(case, states, reference)
     matched = [(i, j) for (i, t) in enumerate(times)
         for j in (findlast(ref -> abs(ref - t) <= 1.0, ref_time),) if !isnothing(j)]
     isempty(matched) && error("No simulation report times match the reference summary.")
+    if check_producers
+        length(matched) == length(states) || error("Missing GCONPROD reference reports.")
+    end
+    producers = 0
     println("Matched $(length(matched))/$(length(case.dt)) report times")
     for (category, series) in (("FIELD", Dict("FIELD" => reference["VALUES"]["FIELD"])),
             ("GROUP", reference["VALUES"]["GROUP"]), ("WELLS", reference["VALUES"]["WELLS"]))
@@ -86,11 +92,29 @@ function compare_facility_summary(case, states, reference)
                 end
                 peak = maximum(abs, ref)
                 discrepancy = abs.(ref .- simulated)
+                if check_producers && key == "WOPR" && peak > 0
+                    producers += 1
+                    # All producers in these four decks flow oil when open.
+                    # Check each report to catch both premature and missed closures.
+                    for (k, (step, _)) in enumerate(matched)
+                        cfg = states[step][:Facility][:WellGroupConfiguration]
+                        shut = cfg.operating_controls[Symbol(name)] isa DisabledControl
+                        shut == iszero(ref[k]) && shut == (simulated[k] < 1e-4) ||
+                            error("Unexpected production status for $name on report $step.")
+                    end
+                elseif check_producers && key in ("FOPR", "FGPR")
+                    maximum(discrepancy) <= 0.05*peak ||
+                        error("$key error exceeds 5% of peak reference production.")
+                end
                 println("$name $key: peak reference = $(round(peak; sigdigits = 6)) m³/day, " *
                     "mean error = $(round(mean(discrepancy); sigdigits = 4)) m³/day, " *
                     "max error = $(round(maximum(discrepancy); sigdigits = 4)) m³/day")
             end
         end
+    end
+    if check_producers
+        producers == 5 || error("Expected five GCONPROD producer series, found $producers.")
+        println("Verified production status for $producers wells on all reports.")
     end
 end
 
@@ -170,7 +194,21 @@ function verify_final_gas_sales(case, states)
     end
 end
 
-function validate_facility_decks(root, paths; verify_vfp = false)
+function reference_step_case(case, reference)
+    # Reproduce the sampling grid independently of the reference rates.
+    # Preserve every deck boundary so control changes stay at their deck times.
+    ends = cumsum(case.dt)
+    times = reference["TIME"].seconds
+    dt = diff(vcat(0.0, times))
+    all(>(0), dt) || error("Expected strictly increasing reference times.")
+    all(t -> any(s -> abs(s - t) <= 1, times), ends) ||
+        error("Reference summary omits a schedule boundary.")
+    steps = [searchsortedfirst(ends, t - 1) for t in times]
+    return JutulCase(case.model, dt, case.forces[steps]; state0 = case.state0,
+        parameters = case.parameters, input_data = case.input_data, start_date = case.start_date)
+end
+
+function validate_facility_decks(root, paths; verify_vfp = false, reference_steps = false)
     failures = String[]
     for relative in paths
         file = joinpath(root, relative*".DATA")
@@ -178,17 +216,36 @@ function validate_facility_decks(root, paths; verify_vfp = false)
         println()
         println(name)
         try
-            case = setup_case_from_data_file(file; advanced_facility = true)
-            run = simulate_reservoir(case; info_level = -1, error_on_incomplete = true)
+            ref = joinpath(dirname(file), "opm-simulation-reference", "flow", name*".SMSPEC")
+            reference = isfile(ref) ? read_summary(ref; format = :structured) : nothing
+            check_producers = name in ("T1L", "T1W", "T2G", "T2O")
+            check_producers && isnothing(reference) && error("Missing GCONPROD reference summary.")
+            case = setup_case_from_data_file(file; advanced_facility = true,
+                group_shutdown_interval = reference_steps ? :ministep : :report)
+            options = (;)
+            if reference_steps
+                case = reference_step_case(case, reference)
+                options = (timesteps = :none, initial_dt = first(case.dt), max_timestep = maximum(case.dt))
+            end
+            run = simulate_reservoir(case; info_level = -1, error_on_incomplete = true, options...)
             states = run.result.states
             step_count = length(case.dt)
             length(states) == step_count || error("Completed only $(length(states)) of $step_count report steps.")
             println("Completed $step_count/$step_count report steps.")
+            mini = [m for report in run.result.reports for m in report[:ministeps]]
+            println("Solver steps $(length(mini)), rejected $(count(m -> !m[:success], mini)).")
+            if reference_steps && length(mini) != step_count
+                for (i, report) in enumerate(run.result.reports)
+                    steps = report[:ministeps]
+                    length(steps) == 1 && continue
+                    println("Reference interval $i subdivided. Trial days and Newton iterations: ",
+                        [(m[:dt]/86400, length(m[:steps]), m[:success]) for m in steps])
+                end
+            end
             verify_final_gas_sales(case, states)
             verify_vfp && verify_vfp_reports(case, states)
-            ref = joinpath(dirname(file), "opm-simulation-reference", "flow", name*".SMSPEC")
-            if isfile(ref)
-                compare_facility_summary(case, states, read_summary(ref; format = :structured))
+            if !isnothing(reference)
+                compare_facility_summary(case, states, reference; check_producers)
             else
                 println("This checkout has no reference summary.")
             end
@@ -207,7 +264,10 @@ if abspath(PROGRAM_FILE) == abspath(@__FILE__)
     isempty(ARGS) && error("Pass the root of a local opm-tests checkout.")
     selected = ARGS[2:end]
     nested = "--nested-vfp" in selected
-    if "--all-groups" in selected
+    if "--gconprod-steps" in selected
+        cases = filter(startswith("gconprod/"), FACILITY_REFERENCE_CASES)
+        validate_facility_decks(first(ARGS), cases; reference_steps = true)
+    elseif "--all-groups" in selected
         directory = joinpath(first(ARGS), "grupcntl")
         cases = [joinpath("grupcntl", first(splitext(f))) for f in readdir(directory)
             if startswith(f, "GRUPCNTL-") && endswith(f, ".DATA")]
