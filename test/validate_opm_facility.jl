@@ -3,6 +3,8 @@
 # Every deck is checked against its own constraints at every report.
 # Append --compare for informational OPM rate differences.
 # Append --nested-vfp to run the nested MODEL02 cases.
+# Append --extended to allow shorter timesteps and more nonlinear iterations.
+# Append --actionx to exercise conditional facility schedules.
 # Append --all-groups to run every GRUPCNTL deck in the checkout.
 # Append --gconprod-steps to replay the four GCONPROD decks at OPM summary times.
 # To select other cases, append paths relative to the checkout without ".DATA".
@@ -10,6 +12,11 @@ using GeoEnergyIO, JutulDarcy
 using Jutul: JutulCase
 using Statistics
 
+const FACILITY_ACTION_CASES = ["actionx/ACTIONX_$key" for key in (
+    "FRACTIONAL_SECOND", "GCONPROD", "GCONINJE", "GCONSUMP", "GEFAC", "GRUPTREE",
+    "UDQ", "WCONHIST", "WCONINJH", "WCONINJE", "WCONPROD", "WEFAC", "WELTARG",
+    "WGRUPCON", "WPIMULT")]
+push!(FACILITY_ACTION_CASES, "udq_actionx/UDQ_ACTIONX")
 const FACILITY_REFERENCE_CASES = [
     "gecon/GECON-01",
     "gecon/GECON-02",
@@ -114,7 +121,7 @@ function reference_step_case(case, reference)
         parameters = case.parameters, input_data = case.input_data, start_date = case.start_date)
 end
 
-function validate_facility_decks(root, paths; compare = false, reference_steps = false)
+function validate_facility_decks(root, paths; compare = false, reference_steps = false, extended = false)
     failures = String[]
     for relative in paths
         file = joinpath(root, relative*".DATA")
@@ -126,9 +133,14 @@ function validate_facility_decks(root, paths; compare = false, reference_steps =
             case = setup_case_from_data_file(file; advanced_facility = true,
                 group_shutdown_interval = reference_steps ? :ministep : :report)
             options = (;)
+            if extended
+                options = (min_timestep = 0.0, max_nonlinear_iterations = 30,
+                    well_iterations = 50, well_outer_iterations_limit = 2)
+                println("Extended solver settings ", options)
+            end
             if reference_steps
                 case = reference_step_case(case, read_summary(ref; format = :structured))
-                options = (timesteps = :none, initial_dt = first(case.dt), max_timestep = maximum(case.dt))
+                options = (; options..., timesteps = :none, initial_dt = first(case.dt), max_timestep = maximum(case.dt))
             end
             run = simulate_reservoir(case; info_level = -1, error_on_incomplete = true, options...)
             states = run.result.states
@@ -143,6 +155,14 @@ function validate_facility_decks(root, paths; compare = false, reference_steps =
                     length(steps) == 1 && continue
                     println("Reference interval $i subdivided. Trial days and Newton iterations: ",
                         [(m[:dt]/86400, length(m[:steps]), m[:success]) for m in steps])
+                end
+            end
+            cfg = last(states)[:Facility][:WellGroupConfiguration]
+            if !isnothing(cfg.action_state)
+                events = cfg.action_state.events
+                println("Applied $(length(events)) ACTIONX events.")
+                for e in events
+                    println("  $(e.name) at day $(round(e.time/86400; digits = 8)), selected wells $(e.wells)")
                 end
             end
             audit = validate_facility_constraints(case, run)
@@ -170,20 +190,23 @@ end
 if abspath(PROGRAM_FILE) == abspath(@__FILE__)
     isempty(ARGS) && error("Pass the root of a local opm-tests checkout.")
     compare = "--compare" in ARGS
-    selected = filter(!=("--compare"), ARGS[2:end])
+    extended = "--extended" in ARGS
+    selected = filter(s -> s ∉ ("--compare", "--extended"), ARGS[2:end])
     nested = "--nested-vfp" in selected
     if "--gconprod-steps" in selected
         cases = filter(startswith("gconprod/"), FACILITY_REFERENCE_CASES)
-        validate_facility_decks(first(ARGS), cases; compare, reference_steps = true)
+        validate_facility_decks(first(ARGS), cases; compare, extended, reference_steps = true)
+    elseif "--actionx" in selected
+        validate_facility_decks(first(ARGS), FACILITY_ACTION_CASES; compare, extended)
     elseif "--all-groups" in selected
         directory = joinpath(first(ARGS), "grupcntl")
         cases = [joinpath("grupcntl", first(splitext(f))) for f in readdir(directory)
             if startswith(f, "GRUPCNTL-") && endswith(f, ".DATA")]
         isempty(cases) && error("No GRUPCNTL decks found in $directory.")
-        validate_facility_decks(first(ARGS), cases; compare)
+        validate_facility_decks(first(ARGS), cases; compare, extended)
     else
         paths = filter(!=("--nested-vfp"), selected)
         cases = nested ? NESTED_VFP_REFERENCE_CASES : FACILITY_REFERENCE_CASES
-        validate_facility_decks(first(ARGS), isempty(paths) ? cases : paths; compare)
+        validate_facility_decks(first(ARGS), isempty(paths) ? cases : paths; compare, extended)
     end
 end

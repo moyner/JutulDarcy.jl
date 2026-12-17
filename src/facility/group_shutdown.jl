@@ -117,13 +117,17 @@ function apply_group_shutdowns(wsol, storage, model, forces)
     for key in wsol.facilities
         s, = Jutul.submodel_evaluation_pair(storage, model, key)
         cfg = s.state.WellGroupConfiguration
+        if !isnothing(cfg.action_state) && !isnothing(cfg.action_state.overrides)
+            result = merge(result, cfg.action_state.overrides)
+        end
+        mask_source = result
         for (well, shutdown) in cfg.group_shutdowns
             shutdown.stop && continue # STOP permits crossflow. SHUT isolates the well.
-            result === forces && (result = copy(forces))
+            result === mask_source && (result = copy(mask_source))
             k = WellMerging.merged_well_key(model, well)
             domain = physical_representation(model[k])
             wf = result[k]
-            if wf.mask === forces[k].mask
+            if wf.mask === mask_source[k].mask
                 # Copy only once even when several wells share a model.
                 mask = isnothing(wf.mask) ? PerforationMask(ones(length(domain.perforations.self))) : copy(wf.mask)
                 result[k] = merge(wf, (; mask))

@@ -1070,6 +1070,8 @@ struct GroupWellShutdown
     stop::Bool
 end
 
+abstract type AbstractActionState end
+
 mutable struct WellGroupConfiguration{T, O, L}
     const operating_controls::T # Currently operating control
     const requested_controls::O # The requested control (which may be different if limits are hit)
@@ -1082,14 +1084,15 @@ mutable struct WellGroupConfiguration{T, O, L}
     well_allocation_guides::Vector{Float64}
     guide_samples::Dict{Symbol, GuideRateSample}
     group_shutdowns::Dict{Symbol, GroupWellShutdown}
+    action_state::Union{Nothing, AbstractActionState}
     check_group_shutdown::Bool
     function WellGroupConfiguration(; operating, limits, requested = operating, step = 0,
             schedule = nothing, group_control_scale = Float64[], well_allocation_guides = Float64[],
             guide_samples = Dict{Symbol, GuideRateSample}(),
-            group_shutdowns = Dict{Symbol, GroupWellShutdown}(), check_group_shutdown = false)
+            group_shutdowns = Dict{Symbol, GroupWellShutdown}(), action_state = nothing, check_group_shutdown = false)
         new{typeof(operating), typeof(requested), typeof(limits)}(
             operating, requested, limits, step, schedule, false, false, group_control_scale,
-            well_allocation_guides, guide_samples, group_shutdowns, check_group_shutdown)
+            well_allocation_guides, guide_samples, group_shutdowns, action_state, check_group_shutdown)
     end
 end
 
@@ -1126,6 +1129,7 @@ function Base.copy(c::WellGroupConfiguration)
         well_allocation_guides = copy(c.well_allocation_guides),
         guide_samples = copy(c.guide_samples),
         group_shutdowns = copy(c.group_shutdowns),
+        action_state = c.action_state,
         check_group_shutdown = c.check_group_shutdown
     )
 end
@@ -1152,6 +1156,7 @@ function Jutul.update_values!(old::WellGroupConfiguration, new::WellGroupConfigu
     old.well_allocation_guides = copy(new.well_allocation_guides)
     old.guide_samples = copy(new.guide_samples)
     old.group_shutdowns = copy(new.group_shutdowns)
+    old.action_state = new.action_state
     old.check_group_shutdown = new.check_group_shutdown
     return old
 end

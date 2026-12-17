@@ -49,6 +49,9 @@ For a secondary surface limit with a `WELL` exceed action, the advanced
 facility shuts the worst offending producer from the following interval.
 It also evaluates `GECON` minimum oil and gas rates and ratio limits with
 the `WELL` or `NONE` action at those same decision points.
+With unmerged wells, `ACTIONX` can update well and group controls from
+calendar dates, rates, ratios, pressures and simple user-defined quantities.
+Conditions use the previous accepted solution at each interval boundary.
 
 The default facility handles flat surface-rate `GCONPROD` and `GCONINJE`
 allocation groups with individual well limits and `GRUPTREE` ancestor lookup.
@@ -197,6 +200,7 @@ function setup_case_from_parsed_data(datafile;
     end
     # Parse wells
     msg("Parsing schedule.")
+    actions = skip_forces ? nothing : setup_deck_actions(datafile, advanced_facility)
     t_schedule = @elapsed if skip_forces
         wells = []
         deck_groups = Dict{Symbol, Vector{Symbol}}()
@@ -204,7 +208,7 @@ function setup_case_from_parsed_data(datafile;
         dt = [1.0]
     else
         wells, controls, limits, cstep, dt, well_forces, deck_groups = parse_schedule(
-            domain, sys_facility, datafile; well_type, include_groups = true, advanced_facility)
+            domain, sys_facility, datafile; well_type, include_groups = true, advanced_facility, actions)
         if skip_wells
             empty!(wells)
         end
@@ -238,7 +242,7 @@ function setup_case_from_parsed_data(datafile;
         extra_arg[:well_groups] = deck_groups
     end
     if advanced_facility && !isempty(wells)
-        extra_arg[:facility_group_symbols] = deck_facility_group_symbols(datafile["SCHEDULE"])
+        extra_arg[:facility_group_symbols] = deck_facility_group_symbols(datafile["SCHEDULE"], actions)
     end
     if sys isa CompositionalSystem && haskey(props, "SSHIFTS")
         extra_arg[:facility_system] = FacilitySystem(sys_facility)
@@ -382,6 +386,9 @@ function setup_case_from_parsed_data(datafile;
     else
         forces = parse_forces(model, datafile, sys, wells, controls, limits, cstep, dt, well_forces;
             group_shutdown_interval)
+        if !isnothing(actions)
+            attach_deck_actions!(model, forces, actions)
+        end
     end
     msg("Complete in $(round(t_forces, sigdigits = 3)) seconds.")
     msg("Setting up initial state.")
@@ -713,7 +720,7 @@ function compdat_to_connection_factors(domain, wspec, v, step; sort = true, orde
 end
 
 function parse_schedule(domain, runspec, props, schedule, sys; well_type = :data,
-        include_groups = false, advanced_facility = false)
+        include_groups = false, advanced_facility = false, actions = nothing)
     G = physical_representation(domain)
     ijk_lookup = ijk_lookup_dict(G)
     parsed = parse_control_steps(runspec, props, schedule, sys; advanced_facility)
@@ -737,38 +744,13 @@ function parse_schedule(domain, runspec, props, schedule, sys; well_type = :data
         k_is_simple_well = well_type == :simple || (well_type == :data && isnothing(msdata_k))
         W, wc_base, WI_base, open = parse_well_from_compdat(domain, k, v, wspec, msdata_k, compord, length(completions); simple_well = k_is_simple_well)
         has_segment_valves = !k_is_simple_well && !isnothing(msdata_k) && haskey(msdata_k, "WSEGVALV")
-        n_wi = length(WI_base)
-        T = eltype(WI_base)
+        if !isnothing(actions)
+            actions.connections[Symbol(k)] = (wc_base, WI_base)
+        end
         for (i, c) in enumerate(completions)
             compdat = c[k]
-            well_control = controls[i][k]
-            flag = status[i][k]
-            well_is_shut = well_control isa DisabledControl
-            wi_mul = zeros(T, n_wi)
-            if !well_is_shut
-                wc, WI, open, multipliers, = compdat_to_connection_factors(domain, wspec, compdat, i, ijk_lookup = ijk_lookup, sort = false)
-                for (c, wi, is_open, mul) in zip(wc, WI, open, multipliers)
-                    compl_idx = findfirst(isequal(c), wc_base)
-                    if isnothing(compl_idx)
-                        # This perforation is missing, leave at zero.
-                        continue
-                    end
-                    wi_mul[compl_idx] = mul*wi*is_open/WI_base[compl_idx]
-                end
-            end
-            if !well_is_shut
-                # Multiply by well factor to account for downtime in
-                # pressure drop when well is not always active
-                @. wi_mul *= well_control.factor
-            end
-            if flag == "SHUT"
-                @. wi_mul = 0.0
-            end
-            if all(isapprox(1.0), wi_mul)
-                mask = nothing
-            else
-                mask = PerforationMask(wi_mul)
-            end
+            mask = deck_perforation_mask(domain, wspec, compdat, i, ijk_lookup,
+                controls[i][k], status[i][k], wc_base, WI_base)
             # TODO: Make this use setup_forces properly
             if has_segment_valves
                 segment_models = data_file_segment_valve_models(msdata_k; step = i)
@@ -788,6 +770,70 @@ function parse_schedule(domain, runspec, props, schedule, sys; well_type = :data
         return (out..., groups)
     end
     return out
+end
+
+function deck_perforation_mask(domain, wspec, compdat, i, ijk_lookup, well_control, flag, wc_base, WI_base)
+    well_is_shut = well_control isa DisabledControl
+    wi_mul = zeros(eltype(WI_base), length(WI_base))
+    if !well_is_shut
+        wc, WI, open, multipliers, = compdat_to_connection_factors(domain, wspec, compdat, i, ijk_lookup = ijk_lookup, sort = false)
+        for (c, wi, is_open, mul) in zip(wc, WI, open, multipliers)
+            compl_idx = findfirst(isequal(c), wc_base)
+            if isnothing(compl_idx)
+                # This perforation is missing, leave at zero.
+                continue
+            end
+            wi_mul[compl_idx] = mul*wi*is_open/WI_base[compl_idx]
+        end
+    end
+    if !well_is_shut
+        # Multiply by well factor to account for downtime in
+        # pressure drop when well is not always active
+        @. wi_mul *= well_control.factor
+    end
+    if flag == "SHUT"
+        @. wi_mul = 0.0
+    end
+    if all(isapprox(1.0), wi_mul)
+        mask = nothing
+    else
+        mask = PerforationMask(wi_mul)
+    end
+    return mask
+end
+
+function deck_force_controls!(wforce, model, ctrl, lim, schedule, i)
+    ctrl_s = Dict{Symbol, Any}()
+    for (k, v) in pairs(ctrl)
+        wf_k = wforce[Symbol(k)]
+        if !isa(v, DisabledControl) && !isnothing(wf_k.mask)
+            if all(isequal(0), wf_k.mask.values)
+                jutul_message("Shutting $k", "Well has no open perforations at step $i, shutting.")
+                v = DisabledControl()
+            end
+        end
+        ctrl_s[Symbol(k)] = v
+    end
+    if !isnothing(schedule)
+        # Match the WEFAC treatment in parse_schedule. Scaling both the
+        # connection and the surface source preserves flowing drawdown
+        # while the reservoir sees the time-averaged field withdrawal.
+        for (j, name) in enumerate(model[:Facility].domain.well_symbols)
+            factor = schedule.well_group_efficiency[j]
+            control = ctrl_s[name]
+            (isone(factor) || control isa DisabledControl) && continue
+            ctrl_s[name] = replace_target(control, control.target; factor = factor*control.factor)
+            wf = wforce[name]
+            n = length(physical_representation(model[name]).perforations.reservoir)
+            weights = isnothing(wf.mask) ? fill(factor, n) : factor.*wf.mask.values
+            wforce[name] = merge(wf, (mask = PerforationMask(weights),))
+        end
+    end
+    lim_s = Dict{Symbol, Any}()
+    for (k, v) in pairs(lim)
+        lim_s[Symbol(k)] = v
+    end
+    return ctrl_s, lim_s
 end
 
 function ijk_lookup_dict(G)
@@ -865,42 +911,14 @@ function parse_forces(model, datafile, sys, wells, controls, limits, cstep, dt, 
     i = 0
     for (ctrl, lim, wforce) in zip(controls, limits, well_forces)
         i += 1
-        ctrl_s = Dict{Symbol, Any}()
-        for (k, v) in pairs(ctrl)
-            wf_k = wforce[Symbol(k)]
-            if !isa(v, DisabledControl) && !isnothing(wf_k.mask)
-                if all(isequal(0), wf_k.mask.values)
-                    jutul_message("Shutting $k", "Well has no open perforations at step $i, shutting.")
-                    v = DisabledControl()
-                end
-            end
-            ctrl_s[Symbol(k)] = v
-        end
-        if !isnothing(schedules)
-            # Match the WEFAC treatment in parse_schedule. Scaling both the
-            # connection and the surface source preserves flowing drawdown
-            # while the reservoir sees the time-averaged field withdrawal.
-            for (j, name) in enumerate(model[:Facility].domain.well_symbols)
-                factor = schedules[i].well_group_efficiency[j]
-                control = ctrl_s[name]
-                (isone(factor) || control isa DisabledControl) && continue
-                ctrl_s[name] = replace_target(control, control.target; factor = factor*control.factor)
-                wf = wforce[name]
-                n = length(physical_representation(model[name]).perforations.reservoir)
-                weights = isnothing(wf.mask) ? fill(factor, n) : factor.*wf.mask.values
-                wforce[name] = merge(wf, (mask = PerforationMask(weights),))
-            end
-        end
-        lim_s = Dict{Symbol, Any}()
-        for (k, v) in pairs(lim)
-            lim_s[Symbol(k)] = v
-        end
+        schedule = isnothing(schedules) ? nothing : schedules[i]
+        ctrl_s, lim_s = deck_force_controls!(wforce, model, ctrl, lim, schedule, i)
         f = setup_reservoir_forces(model;
             bc = bc,
             sources = sources,
             control = ctrl_s,
             limits = lim_s,
-            facility_schedule = isnothing(schedules) ? nothing : schedules[i],
+            facility_schedule = schedule,
             aquifer_forces[i]...,
             pairs(wforce)...)
         push!(forces, f)
@@ -1906,7 +1924,7 @@ function parse_schedule(domain, sys, datafile; kwarg...)
     return parse_schedule(domain, datafile["RUNSPEC"], props, schedule, sys; kwarg...)
 end
 
-function parse_control_steps(runspec, props, schedule, sys; advanced_facility = false)
+function parse_control_steps(runspec, props, schedule, sys; advanced_facility = false, final_only = false)
     rho_s = reference_densities(sys)
     phases = get_phases(sys)
 
@@ -2083,7 +2101,9 @@ function parse_control_steps(runspec, props, schedule, sys; advanced_facility = 
             end
         end
         for (key, kword) in pairs(step)
-            if key == "DATES"
+            if final_only && key in ("DATES", "TIME", "TSTEP")
+                continue
+            elseif key == "DATES"
                 if ismissing(start_date)
                     @warn "Defaulted date in parsed data and DATES is used. Setting start date to Jan 1. 1983."
                     start_date = DateTime("1983-01-01")
@@ -2231,7 +2251,7 @@ function parse_control_steps(runspec, props, schedule, sys; advanced_facility = 
             elseif key == "TUNING"
                 # Initial settings are applied in setup_reservoir_simulator.
             elseif key in skip || key in ("GRUPTREE", "GCONPROD", "GCONINJE", "WGRUPCON") ||
-                    (advanced_facility && key in ("VFPPROD", "VFPINJ", "WVFPDP", "GEFAC", "GUIDERAT", "GCONSALE", "GCONSUMP", "GECON"))
+                    (advanced_facility && key in ("ACTIONX", "UDQ", "VFPPROD", "VFPINJ", "WVFPDP", "GEFAC", "GUIDERAT", "GCONSALE", "GCONSUMP", "GECON"))
                 # Already handled
             elseif key == "WSEGVALV"
                 for rec in kword
@@ -2282,7 +2302,9 @@ function parse_control_steps(runspec, props, schedule, sys; advanced_facility = 
             end
         end
         set_active_controls!(active_controls, controls)
-        if found_time
+        # Conditional schedule replay only needs the last snapshot.
+        final_only && ctrl_ix != length(steps) && continue
+        if found_time || final_only
             push!(all_compdat, deepcopy(compdat))
             push!(all_controls, deepcopy(controls))
             step_limits = Dict(name => apply_deck_group_limits(lim, get(group_specs, name, nothing)) for (name, lim) in limits)

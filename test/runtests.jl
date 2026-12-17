@@ -73,6 +73,7 @@ end
     include("well_groups.jl")
     include("deck_group_controls.jl")
     include("advanced_facility.jl")
+    include("actionx.jl")
 end
 
 @testitem "Nested groups with VFP" tags = [:ci_well_controls, :wells, :controls, :groups, :input] begin

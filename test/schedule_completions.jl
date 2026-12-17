@@ -3,7 +3,10 @@ import JutulDarcy as JD
 
 @testset "Schedule completion interpretation" begin
     sys = ImmiscibleSystem((AqueousPhase(),LiquidPhase()))
-    @test_throws "THP control not supported" JD.producer_control(sys,"OPEN","THP",1.,0.,0.,1.,1e7)
+    @test_throws "THP mode requires a positive pressure target" JD.producer_control(sys,"OPEN","THP",1.,0.,0.,1.,1e7)
+    ctrl, = JD.producer_control(sys, "OPEN", "THP", 1., 0., 0., 1., 1e7; thp = 2e6)
+    @test ctrl.target isa JD.TubingHeadPressureTarget
+    @test ctrl.target.value == 2e6
     dom = reservoir_domain(CartesianMesh((1,1,1),(100.,100.,10.));permeability=1e-13,porosity=0.2)
     for steps in ([],[Dict{String,Any}()])
         schedule = Dict("WELSPECS"=>Dict(),"STEPS"=>steps)

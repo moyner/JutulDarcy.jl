@@ -25,6 +25,9 @@ function Jutul.update_before_step_multimodel_backend!(
     function value_has_promoted_type(newval::T1, oldval::T2) where {T1, T2}
         return T1 != T2 && promote_type(T1, T2) == T1
     end
+    if haskey(forces_g[key], :actionx)
+        forces_g = action_forces_before_step!(storage_g, model_g, forces_g, key, recorder)
+    end
     forces = forces_g[key]
     # Set control to whatever is on the forces
     storage = storage_g[key]
@@ -87,7 +90,7 @@ function Jutul.update_before_step_multimodel_backend!(
         retry_control = well_was_shut && !new_is_disabled && !is_zero_rate_control(newctrl)
         changed = (is_new_step && newctrl != oldctrl) || retry_control
         if model.domain.advanced
-            changed |= is_new_step
+            changed |= is_new_step || newctrl != oldctrl && !isnothing(cfg.action_state)
         end
         if is_new_step && op_ctrls[key].target isa GroupRateTarget
             group_target = op_ctrls[key].target
@@ -112,7 +115,15 @@ function Jutul.update_before_step_multimodel_backend!(
         end
         pos = get_well_position(model.domain, key)
         if q_t isa Vector
-            if changed && well_was_shut && newctrl isa InjectorControl && newctrl.target isa TotalRateTarget
+            switched = false
+            if model.domain.advanced && !new_is_disabled
+                previous = storage.state0.WellGroupConfiguration.requested_controls[key]
+                switched = (previous isa InjectorControl && newctrl isa ProducerControl) ||
+                    (newctrl isa InjectorControl && (previous isa ProducerControl ||
+                    (previous isa InjectorControl && previous.phases != newctrl.phases)))
+                switched && seed_switched_well!(storage_g, model_g, forces_g, key, newctrl, storage.state, pos)
+            end
+            if (switched || (changed && well_was_shut)) && newctrl isa InjectorControl && newctrl.target isa TotalRateTarget
                 initialize_injector_rate!(storage.state, pos, newctrl)
             else
                 q_t[pos] = valid_surface_rate_for_control(q_t[pos], newctrl)
@@ -149,6 +160,48 @@ function Jutul.update_before_step_multimodel_backend!(
             backend_reservoir_model = backend_model[:Reservoir])
     end
     return nothing
+end
+
+# A change of stream invalidates both the upstream fluid composition and
+# drawdown of the previous solve. Seed only the Newton iterate. Accumulation
+# still uses the accepted state, including the old fluid in the wellbore.
+function seed_switched_well!(storage, model, forces, well, control, state, i)
+    haskey(model.models, well) || return
+    wmodel = model[well]
+    wmodel isa SimpleWellFlowModel || return
+    ws = storage[well].state
+    haskey(ws, :BlackOilUnknown) || return
+    rs = storage[:Reservoir].state0
+    cells = physical_representation(wmodel).perforations.reservoir
+    mask = forces[well].mask
+    weights = isnothing(mask) ? ws.WellIndices : ws.WellIndices.*mask.values
+    perf = argmax(value.(weights))
+    c = cells[perf]
+    p = value(rs.Pressure[c])
+    x = ws.BlackOilUnknown[1]
+    if control isa ProducerControl
+        # Start with reservoir fluid at the strongest open connection.
+        y = rs.BlackOilUnknown[c]
+        ws.BlackOilUnknown[1] = BlackOilX(Jutul.replace_value(x.val, value(y.val)), y.phases_present, y.sat_close)
+        if haskey(ws, :ImmiscibleSaturation)
+            sw = ws.ImmiscibleSaturation
+            sw[1] = Jutul.replace_value(sw[1], value(rs.ImmiscibleSaturation[c]))
+        end
+    else
+        phases = get_phases(wmodel.system)
+        fraction(T) = sum(v for (ph, v) in control.phases if phases[ph] isa T; init = 0.0)
+        if haskey(ws, :ImmiscibleSaturation)
+            sw = ws.ImmiscibleSaturation
+            sw[1] = Jutul.replace_value(sw[1], fraction(AqueousPhase))
+        end
+        ws.BlackOilUnknown[1] = BlackOilX(Jutul.replace_value(x.val, fraction(VaporPhase)), OilAndGas, false)
+    end
+    ws.Pressure[1] = Jutul.replace_value(ws.Pressure[1], p)
+    state.BottomHolePressure[i] = Jutul.replace_value(state.BottomHolePressure[i], p)
+    for rates in (state.SurfacePhaseRates, state.SurfaceComponentRates), j in axes(rates, 1)
+        rates[j, i] = Jutul.replace_value(rates[j, i], 0.0)
+    end
+    state.WellReservoirVolumeRate[i] = Jutul.replace_value(state.WellReservoirVolumeRate[i], 0.0)
 end
 
 function initialize_injector_rate!(state, well, control::InjectorControl)

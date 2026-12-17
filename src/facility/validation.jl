@@ -52,6 +52,10 @@ function validate_facility_constraints(case::JutulCase, states::AbstractVector;
         force = forces[:Facility]
         haskey(report, :Facility) || throw(ArgumentError("Missing Facility at report $step. Pass the full result instead of reservoir-only states."))
         f = JutulStorage(report[:Facility])
+        action = f.WellGroupConfiguration.action_state
+        if !isnothing(action) && !isnothing(action.overrides)
+            force = action.overrides[:Facility]
+        end
         schedule = force.facility_schedule
         ctx = (; step, time, deviations, actions, atol, rtol, checks = Ref(0))
         audit_well_constraints!(ctx, model, f, force, previous)
@@ -60,6 +64,9 @@ function validate_facility_constraints(case::JutulCase, states::AbstractVector;
             audit_group_limits!(ctx, model, f, schedule, totals)
             if case.input_data isa AbstractDict && haskey(case.input_data, "SCHEDULE")
                 steps = case.input_data["SCHEDULE"]["STEPS"]
+                if !isnothing(action)
+                    steps = action_steps(forces[:Facility].actionx, action.step, action.events)
+                end
                 for j in (deck_step + 1):schedule.step
                     for rec in get(steps[j], "GCONSALE", ())
                         sales[Symbol(rec[1])] = rec

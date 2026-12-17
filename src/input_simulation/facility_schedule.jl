@@ -4,12 +4,13 @@ const DECK_FACILITY_STREAMS = (DECK_PRODUCTION, :WATER, :OIL, :GAS)
 deck_injection_stream(phase) = phase == "WAT" ? :WATER : Symbol(phase)
 deck_group_symbol(group, stream) = Symbol(group, "_", stream)
 
-function deck_facility_group_symbols(schedule)
+function deck_facility_group_symbols(schedule, actions = nothing)
     names = Set([:FIELD])
     for spec in values(schedule["WELSPECS"])
         push!(names, Symbol(spec.group))
     end
-    for step in schedule["STEPS"]
+    steps = schedule["STEPS"]
+    for step in (isnothing(actions) ? steps : Iterators.flatten((steps, actions.structure)))
         for record in get(step, "GRUPTREE", [])
             union!(names, Symbol.(record[1:2]))
         end
@@ -163,7 +164,7 @@ function deck_well_vfp_record(key, rec)
     return (injection = true, table = 0, lift = 0.0, limit = Inf, thp_control = false)
 end
 
-function parse_facility_schedules(model, data; group_shutdown_interval = :report)
+function parse_facility_schedules(model, data; group_shutdown_interval = :report, replay_from = nothing)
     group_shutdown_interval in (:report, :ministep) ||
         throw(ArgumentError("group_shutdown_interval must be :report or :ministep."))
     facility = model[:Facility]
@@ -199,6 +200,7 @@ function parse_facility_schedules(model, data; group_shutdown_interval = :report
     end
     out = FacilitySchedule[]
     preferred = Dict(Symbol(name) => spec.preferred_phase for (name, spec) in schedule["WELSPECS"])
+    open_wells = Set{Symbol}()
     for (step_index, step) in enumerate(schedule["STEPS"])
         haskey(step, "VFPPROD") && merge!(prod_tables, step["VFPPROD"])
         haskey(step, "VFPINJ") && merge!(inj_tables, step["VFPINJ"])
@@ -256,7 +258,11 @@ function parse_facility_schedules(model, data; group_shutdown_interval = :report
         for rec in get(step, "WGRUPCON", [])
             guides[Symbol(rec[1])] = rec
         end
-        open_wells = Set{Symbol}()
+        # OPEN events from preceding commands in this same transition
+        # must survive even when another command follows them.
+        if isnothing(replay_from) || step_index <= replay_from
+            open_wells = Set{Symbol}()
+        end
         for (key, records) in pairs(step)
             if key in ("WCONPROD", "WCONHIST", "WCONINJE", "WCONINJ", "WCONINJH")
                 for rec in records
@@ -296,6 +302,7 @@ function parse_facility_schedules(model, data; group_shutdown_interval = :report
         for rec in get(step, "WVFPDP", [])
             adjustments[Symbol(rec[1])] = (rec[2], rec[3])
         end
+        !isnothing(replay_from) && step_index < length(schedule["STEPS"]) && continue
         group_limits = [FacilityGroupLimit[] for _ in 1:ng]
         group_guide = zeros(ng)
         basis = fill(:rate, ng)
@@ -420,6 +427,6 @@ function parse_facility_schedules(model, data; group_shutdown_interval = :report
             well_group, well_basis, well_guide, well_guide_scale, vfp, guide_formula,
             rules, preferred_rate, open_wells, copy(stop_wells), step_index, group_shutdown_interval))
     end
-    facility_schedule_stencils!(domain, out)
+    isnothing(replay_from) && facility_schedule_stencils!(domain, out)
     return out
 end

@@ -138,6 +138,83 @@ volume is refreshed between iterations after subtracting injection by
 the other streams. Reservoir-volume conversion uses the first connection's
 PVT conditions.
 
+#### Conditional schedule changes with `ACTIONX`
+
+Use `advanced_facility = true` with unmerged wells. The following example
+reduces the oil target of each producer whose water cut exceeds 80% after
+day 30. It runs at most three times, with at least ten days between runs
+in a METRIC deck.
+
+```text
+UDQ
+ DEFINE WU_CUT WOPR * 0.8 /
+/
+ACTIONX
+ REDUCE 3 10 /
+ TIME >= 30 AND /
+ WWCT 'P*' > 0.8 /
+/
+WELTARG
+ '?' ORAT WU_CUT /
+/
+ENDACTIO
+```
+
+Conditions use the last accepted solution at the start of the next
+interval. Coupled simulations check at internal timestep boundaries.
+A fixed-reservoir run has one interval per report. A failed trial cannot
+consume a run or start a waiting period. Each action sees the same
+pre-change rates, including when several fire together. Commands take
+effect in deck order and persist until superseded. Explicit changes
+scheduled at that boundary take precedence. An action with no following
+interval has no effect or event in the output.
+
+```julia
+result = simulate_reservoir(case)
+cfg = last(result.result.states)[:Facility][:WellGroupConfiguration]
+for event in cfg.action_state.events
+    @show event.name event.time/86400 event.wells
+end
+audit = validate_facility_constraints(case, result)
+```
+
+`event.wells` records the wells selected by the condition. A field or
+group condition alone selects no individual wells. The resolved schedule
+records are in `event.commands`. The audit checks the controls in effect
+for each saved solution. Internal decisions cannot be reconstructed from
+report rates alone.
+
+Supported comparisons include calendar `DAY`, `MNTH`, `YEAR`, elapsed
+`TIME`, field pressure `FPR`, well `WBHP` and `WTHP`, and well, group and
+field rates and ratios. Use the `W`, `G` or `F` prefix with `OPR`, `WPR`,
+`GPR`, `LPR`, `OIR`, `WIR`, `GIR`, `WCT`, `GOR`, `WOR`, `WGR` or `GLR`.
+`FMWPR` and `GMWPR` count flowing producers. Thresholds use deck units.
+Combine comparisons with parentheses, `AND` and `OR`. Well patterns support `*` and `?`. A standalone `?` in a command
+selects the wells matched by the condition. Counters apply to the action
+as a whole. A new definition of the same name starts a fresh counter.
+
+Supported commands include `WCONPROD`, `WCONINJE`, `WCONHIST`, `WCONINJH`,
+`WELOPEN`, `WELTARG`, `WEFAC`, `WGRUPCON`, `WPIMULT`, `WVFPDP`, `GCONPROD`,
+`GCONINJE`, `GECON`, `GCONSUMP`, `GCONSALE`, `GEFAC`, `GRUPTREE` and
+changes to existing wells via `WELSPECS`. The usual restrictions of each schedule keyword still apply. Simple `UDQ`
+records can assign constants and define scalar or per-well values with
+arithmetic, parentheses and `SORTA` or `SORTD` well rankings. A target
+derived from a quantity is sampled when the action fires. General UDQ
+programs, grid changes, new wells, new completions and solver timestep
+commands inside actions are unsupported.
+
+The external test runner accepts `--actionx` for the facility decks.
+To investigate a convergence failure, run the same cases with
+`--extended`. This option removes the deck's minimum timestep in the
+test run, allows 30 nonlinear iterations and allows 50 well iterations
+on each of the first two outer iterations. The ordinary simulation
+defaults are unchanged.
+
+```sh
+julia --project test/validate_opm_facility.jl /path/to/opm-tests --actionx
+julia --project test/validate_opm_facility.jl /path/to/opm-tests --actionx --extended
+```
+
 #### Check a solved facility
 
 Use the full simulation result so the checker can read the well and
