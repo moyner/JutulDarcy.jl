@@ -138,6 +138,49 @@ volume is refreshed between iterations after subtracting injection by
 the other streams. Reservoir-volume conversion uses the first connection's
 PVT conditions.
 
+#### Check a solved facility
+
+Use the full simulation result so the checker can read the well and
+facility variables at each report. The same function accepts the vector
+of states from a fixed-reservoir solve.
+
+```julia
+audit = validate_facility_constraints(case, result)
+fixed = validate_facility_constraints(case, states; io = nothing)
+if !audit.valid
+    @show first(audit.deviations)
+end
+```
+
+The check rebuilds phase, component and reservoir-volume totals from
+individual wells using the membership and efficiencies at each report.
+It checks pressure and rate bounds, VFP pressure balance, allocation,
+reinjection, voidage replacement and net sales. The last step can look
+healthy even when an earlier step violates a limit. For example, gas
+injection alone can exceed a total reservoir-volume cap even when the
+water make-up stream is fully curtailed.
+
+For gas sales, the checker subtracts field fuel and reinjection from
+production plus imports. It checks the sales target up to available supply
+and always enforces the specified minimum in the audit. A shortfall is
+reported even if no gas remains available for reinjection. This check
+does not change the operating controls or open additional wells.
+
+The default output identifies the report, day, well or group, measured
+value, required bound, error and tolerance. Pressures print in bar and
+volume rates in m³/day. Values in `audit.deviations` are in SI units.
+For tighter checks, pass e.g. `rate_atol = 0.1/86400` and `rtol = 1e-4`.
+A discrete limit can be exceeded on the report where the facility decides
+to shut a well. The checker verifies the selection, records it in
+`audit.actions`, and checks that the well stays closed until reopened.
+For decisions between saved reports, the checker can verify the resulting
+well status. It marks the selection `verified = false` because the rates
+used at the decision time are unavailable.
+
+The external deck runner `test/validate_opm_facility.jl` runs this check
+after every simulation. Add `--compare` to print differences from reference
+summaries. Reference differences do not determine whether constraints pass.
+
 #### Discrete group shutdowns
 
 In the advanced facility, `GCONPROD` keeps the selected rate under implicit
@@ -180,6 +223,7 @@ report and therefore gives both options the same decision times.
 
 ```@docs
 simulate_facility
+validate_facility_constraints
 JutulDarcy.WellPotential
 ```
 

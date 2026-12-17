@@ -132,6 +132,36 @@ TSTEP
     @test f2[:GroupSurfaceComponentRates][:, field] ≈
         f2[:GroupSurfaceComponentRates][:, prod] + 0.5*f2[:GroupSurfaceComponentRates][:, child] rtol = 1e-4
     @test f2[:GroupSurfacePhaseRates][2, prod] ≈ -86.4/86400 rtol = 0.01
+    audit = validate_facility_constraints(case, states)
+    @test audit.valid
+    @test audit.states == 2
+    @test audit.checks > 0
+    @test_throws ArgumentError validate_facility_constraints(case, states[1:1])
+    @test_throws ArgumentError validate_facility_constraints(case, states; rtol = -1)
+    # A stale group total must not hide excess flow from a well. Independently
+    # damage another stored total and check the report time and printed units.
+    damaged = deepcopy(states)
+    p1 = findfirst(==(:P1), case.model[:Facility].domain.well_symbols)
+    damaged[1][:Facility][:SurfacePhaseRates][2, p1] -= 20/86400
+    damaged[2][:Facility][:GroupSurfaceComponentRates][1, prod] += 2
+    damaged[2][:Facility][:BottomHolePressure][p1] = 50e5
+    out = IOBuffer()
+    failed = validate_facility_constraints(case, damaged; io = out)
+    @test !failed.valid
+    @test any(d -> d.step == 1 && d.name == :CHILD_PRODUCTION && d.constraint == :orat, failed.deviations)
+    @test any(d -> d.step == 2 && d.name == :PROD_PRODUCTION && d.constraint == :component_balance_1, failed.deviations)
+    @test any(d -> d.name == :P1 && d.constraint == :bhp && d.time == sum(case.dt), failed.deviations)
+    msg = String(take!(out))
+    @test occursin("Report 1", msg) && occursin("Report 2", msg)
+    @test occursin("bar", msg) && occursin("m³/day", msg)
+    @test validate_facility_constraints(case, states; io = nothing).valid
+    tiny = deepcopy(states)
+    tiny[1][:Facility][:GroupSurfacePhaseRates][2, prod] += 0.5/86400
+    @test validate_facility_constraints(case, tiny; io = nothing).valid
+    strict = validate_facility_constraints(case, tiny; rate_atol = 0.01/86400, io = nothing)
+    @test any(d -> d.constraint == :phase_balance_2 && d.name == :PROD_PRODUCTION, strict.deviations)
+    tiny[1][:Facility][:GroupSurfacePhaseRates][2, prod] = NaN
+    @test !validate_facility_constraints(case, tiny; io = nothing).valid
     @test all(s -> s[:Reservoir][:Pressure] == case.state0[:Reservoir][:Pressure], states)
     @test all(s -> s[:Reservoir][:Saturations] == case.state0[:Reservoir][:Saturations], states)
 end
@@ -180,6 +210,12 @@ TSTEP
     @test event.quantity == :wrat
     @test event.rate > event.limit ≈ 60/86400
     @test event.time ≈ first(case.dt)
+    audit = validate_facility_constraints(case, states)
+    @test audit.valid
+    @test only(audit.actions).well == :P1
+    missed = deepcopy(states)
+    empty!(missed[1][:Facility][:WellGroupConfiguration].group_shutdowns)
+    @test !validate_facility_constraints(case, missed; io = nothing).valid
     @test oil(states[1], p1) ≈ 43.2 rtol = 1e-3
     @test all(s -> isapprox(oil(s, p2), 86.4; rtol = 1e-3), states)
     for step in 2:4
@@ -209,6 +245,9 @@ TSTEP
             initial_dt = first(case.dt), post_ministep_hook = cut_once)
         results = run.result.states
         @test rejected[]
+        audit = validate_facility_constraints(coupled, run)
+        @test audit.valid
+        @test only(audit.actions).verified == (interval == :report)
         steps = first(run.result.reports)[:ministeps]
         @test !steps[1][:success] && steps[2][:success]
         decision = first(results)[:Facility][:WellGroupConfiguration].group_shutdowns[:P1]
@@ -311,6 +350,9 @@ TSTEP
     @test configs[4].group_shutdowns[:P1].quantity == :wct
     @test configs[4].group_shutdowns[:P2].quantity == :min_orat
     @test configs[5].operating_controls[:P1] isa DisabledControl
+    audit = validate_facility_constraints(case, states)
+    @test audit.valid
+    @test length(audit.actions) == 3
 end
 
 @testset "BHP-limited well potentials and group allocation" begin

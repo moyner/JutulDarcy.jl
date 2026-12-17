@@ -106,6 +106,7 @@ end
 @testset "Nested group limits, guide shares and rerouting" begin
     case = nested_facility_case(:allocation)
     states = simulate_facility(case; info_level = -1)
+    @test validate_facility_constraints(case, states).valid
     @test length(states) == 3
     for (step, state) in enumerate(states)
         nested_verify_group_balances(case, state, :allocation, step)
@@ -138,6 +139,22 @@ end
             well_acceptance_factor = 1.0)
     end
     @test length(states) == 3
+    @test validate_facility_constraints(case, states).valid
+    if !coupled
+        # Earlier reports use different fuel/import records. Detect an
+        # intermediate sales shortfall even with a correct final report.
+        damaged = deepcopy(states)
+        gas = findfirst(==(:G1), case.model[:Facility].domain.well_symbols)
+        damaged[2][:Facility][:SurfacePhaseRates][3, gas] += 10000/86400
+        violations = validate_facility_constraints(case, damaged; io = nothing).deviations
+        @test any(d -> d.step == 2 && d.constraint == :sales_minimum, violations)
+        # A shortage of available gas cannot relax the scheduled minimum.
+        damaged[2][:Facility][:SurfacePhaseRates][3, :] .= 0.0
+        violations = validate_facility_constraints(case, damaged; io = nothing).deviations
+        sale = only(filter(d -> d.step == 2 && d.constraint == :sales_minimum, violations))
+        @test sale.actual == 0
+        @test sale.limit*86400 ≈ 50000
+    end
     for (step, state) in enumerate(states)
         @test !state[:Facility][:WellGroupConfiguration].freeze_group_scale
         nested_verify_group_balances(case, state, :sales, step)
@@ -161,6 +178,13 @@ end
 @testset "Nested lift and THP changes, shut-in and reopening" begin
     case = nested_facility_case(:lift)
     states = simulate_facility(case; info_level = -1)
+    @test validate_facility_constraints(case, states).valid
+    damaged = deepcopy(states)
+    p = findfirst(==(:P1), case.model[:Facility].domain.well_symbols)
+    damaged[2][:Facility][:TubingHeadPressure][p] -= 1e5
+    deviations = validate_facility_constraints(case, damaged; io = nothing).deviations
+    @test any(d -> d.step == 2 && d.constraint == :vfp, deviations)
+    @test any(d -> d.step == 2 && d.constraint == :thp, deviations)
     @test length(states) == 4
     for (step, state) in enumerate(states)
         nested_verify_group_balances(case, state, :lift, step)
@@ -186,6 +210,25 @@ end
             well_acceptance_factor = 1.0)
     end
     @test length(states) == 4
+    # At report three the gas stream alone exceeds the total RESV
+    # constraint. The solver converges with the make-up water shut.
+    audit = validate_facility_constraints(case, states)
+    @test !audit.valid
+    violation = only(audit.deviations)
+    @test violation.name == :RETURN_WATER
+    @test violation.constraint == :resv
+    @test violation.step == 3
+    @test violation.limit*86400 ≈ 450
+    @test violation.actual*86400 ≈ nested_group_rate(case, states[3], :RETURN_GAS) atol = 0.03
+    if !coupled
+        damaged = deepcopy(states)
+        names = case.model[:Facility].domain.well_symbols
+        damaged[1][:Facility][:WellReservoirVolumeRate][findfirst(==(:W1), names)] += 500/86400
+        damaged[2][:Facility][:SurfacePhaseRates][3, findfirst(==(:G1), names)] += 1e5/86400
+        violations = validate_facility_constraints(case, damaged; io = nothing).deviations
+        @test any(d -> d.step == 1 && d.constraint == :vrep, violations)
+        @test any(d -> d.step == 2 && d.constraint == :grat_from_SOUTH_PRODUCTION, violations)
+    end
     for (step, state) in enumerate(states)
         nested_verify_group_balances(case, state, :reinjection, step)
         nested_verify_vfp(case, state, :reinjection, step)

@@ -45,6 +45,7 @@ module JutulDarcy
     export setup_reservoir_simulator
     export simulate_reservoir
     export simulate_facility
+    export validate_facility_constraints
     export setup_reservoir_state
     export setup_reservoir_forces
     export full_well_outputs
