@@ -105,13 +105,57 @@ reservoir_rate = facility[:GroupReservoirRates][1, g]          # m³/s
 result = simulate_reservoir(case)
 ```
 
-Each group has a production stream and separate water, oil and gas
-injection streams. Surface phase rates follow the fluid system phase
-ordering. Production is negative and injection is positive. Well rates
+Each physical group has a production stream. The default
+`facility_streams = :reachable` adds the water, oil and gas injection
+streams that can be used by wells, group limits or sales. Setup considers
+the whole schedule, including possible `ACTIONX` changes of well role,
+membership and parent. Stream indices stay fixed during simulation.
+Look up streams by name in `group_symbols`. Use `facility_streams = :all`
+to retain all four streams per group, for example to compare results with
+an earlier run. An omitted stream has zero flow.
+
+Surface phase rates follow the fluid system phase ordering. Production
+is negative and injection is positive. Well rates
 describe flowing conditions. A group counts direct well rates weighted
 by `WEFAC` and child rates weighted by each child's `GEFAC`. The full
 product of efficiencies along the path to `FIELD` determines the effective
 rate exchanged with the reservoir.
+
+#### Unknowns and equations
+
+For an isothermal system with `nc` components and `np` phases, the facility
+adds `nc + np + 4` unknowns per well and `nc + np + 2` per group stream.
+Each has a residual in the same Newton system. These counts exclude the
+reservoir and the wellbore model. Holding the reservoir fixed retains
+the wellbore and facility equations.
+
+| Primary variable | Equation |
+| --- | --- |
+| `BottomHolePressure` | Match pressure at the well's top cell. |
+| `TotalSurfaceMassRate` | Satisfy the tightest applicable individual or group control, subject to the well's flow direction. |
+| `SurfaceComponentRates` | Split the mass rate by the produced or injected mixture. |
+| `SurfacePhaseRates` | Convert component mass rates to surface volumes or apply the injector's specified phase fractions. |
+| `WellReservoirVolumeRate` | Convert current rates at the first connection's reservoir conditions. |
+| `TubingHeadPressure` | Match the VFP solution for the current BHP and rates, or BHP for wells without a table. |
+| `GroupSurfaceComponentRates`, `GroupSurfacePhaseRates`, `GroupReservoirRates` | Balance direct wells and immediate children in each rate basis. |
+| `GroupRateMultiplier` | Inherit the parent's allocation unless a local constraint curtails it. |
+
+For single-phase, immiscible and black-oil producers the surface relation
+is `q_phase = q_component / reference_density`. This retains a finite
+derivative when a well starts or stops. Compositional producers use
+surface separation. Well and group balance residuals use kg/s for mass
+and m³/day for volume. Stored rates remain in SI.
+
+For a participating well, let `q` be its positive rate in the group's
+allocation basis, `w` its guide and `m` the local multiplier. The bound
+`(1 - m) * q ≤ m * w` remains regular at both endpoints. A multiplier of
+one leaves the rate unrestricted and zero curtails the participating
+wells completely. Local constraints and the inherited multiplier are
+combined with a smoothed complementarity equation. If a group exceeds
+its limit even at zero allocation, check the contributions of wells
+outside group control with `validate_facility_constraints`.
+
+#### Coupling and step updates
 
 The well presolver evaluates `WellPotential` at the BHP limit at the start
 of a timestep. This physical capacity is distinct from the allocation
@@ -120,10 +164,21 @@ and damp changes between guide updates. An active group allocates rates
 in proportion to the guides of its participating wells. Individual well
 limits and tighter subgroup limits can restrict those shares.
 
-The primary variables include well tubing head pressure and group rates
-and multipliers. The VFP pressure constraint uses the forward table at
-the prescribed THP. At zero flow a well with a table reports zero THP.
-The `REIN` target follows current production in the Newton system.
+The VFP pressure constraint uses the forward table at the prescribed
+THP, so the control equation remains well defined on a flat segment.
+The THP equation inverts the piecewise linear curve and differentiates
+the selected segment with respect to current rates and BHP. On a folded
+curve, prefer a root satisfying the pressure bound, then the one closest
+to the last accepted THP. If no root exists, a unit-slope continuation
+keeps the iteration finite. The audit compares the result with the
+forward table. At zero flow a well with a table reports zero THP.
+
+The `REIN` target and sales constraints follow current production and
+injection in the Newton system. A total `RESV` cap includes the current
+reservoir rates of the other injection streams. Potential-based guides
+and the `VREP` make-up target are held fixed during linearization.
+Discrete shutdowns and conditional schedule changes are evaluated at
+accepted step boundaries.
 For limits that depend on another stream, a failed fixed-reservoir
 solve gets one retry from the saved well state. The retry holds the
 residual scaling fixed during differentiation and retains the derivatives
@@ -135,8 +190,8 @@ reinjection. The `RATE` action limits net exports by curtailing production
 when reinjection capacity runs out. The model does not open dedicated
 gas producers to guarantee a minimum sale. For `VREP`, the make-up
 volume is refreshed between iterations after subtracting injection by
-the other streams. Reservoir-volume conversion uses the first connection's
-PVT conditions.
+the other streams. The audit reconstructs that target from the final
+rates. It also checks whether a bound explains zero flow in an open well.
 
 #### Conditional schedule changes with `ACTIONX`
 

@@ -802,14 +802,4 @@ function well_target_value(ctrl, target::ReinjectionTarget, cond, well, model, s
     return cond.total_mass_rate
 end
 
-function facility_surface_mass_rate_for_well(model::SimulationModel, wsym, fstate; effective::Bool = false)
-    pos = get_well_position(model.domain, wsym)
-    q_t = fstate.TotalSurfaceMassRate[pos]
-    if effective
-        control = fstate.WellGroupConfiguration.operating_controls[wsym]
-        q_t = effective_surface_rate(q_t, control)
-    end
-    return q_t
-end
-
 bottom_hole_pressure(ws) = ws.Pressure[1]

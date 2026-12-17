@@ -182,7 +182,7 @@ function update_well_potentials!(wsol, storage, model, dt, forces, config, execu
             schedule = cfg.schedule
             vfp = isnothing(schedule) ? nothing : schedule.vfp[i]
             if !isnothing(vfp) && isfinite(vfp.thp_limit) && !is_zero_rate_control(ctrl)
-                cond = FacilityVariablesForWell(facility, state, well; drop_ad = true)
+                cond = FacilityVariablesForWell(facility, state, i; drop_ad = true)
                 direction = ctrl isa ProducerControl ? -1 : 1
                 if abs(cond.total_mass_rate) < VFP_MIN_FLOWING_MASS_RATE
                     vfp_starts[(key, i)] = (bhp = cond.bottom_hole_pressure, flow = 0.0)
@@ -250,7 +250,7 @@ function update_well_potentials!(wsol, storage, model, dt, forces, config, execu
                 direction = producer ? -1 : 1
                 potential = max(direction*value(advanced_well_rate(facility, state, i, basis)), 0.0)
                 if producer && !isnothing(schedule) && schedule.well_group[i] != 0 && !isnothing(schedule.guide_formula)
-                    cond = FacilityVariablesForWell(facility, state, well; drop_ad = true)
+                    cond = FacilityVariablesForWell(facility, state, i; drop_ad = true)
                     formula = schedule.guide_formula
                     guide = facility_guide_rate(formula, max(-cond.surface_aqueous_rate, 0.0),
                         max(-cond.surface_liquid_rate, 0.0), max(-cond.surface_vapor_rate, 0.0),
@@ -261,7 +261,7 @@ function update_well_potentials!(wsol, storage, model, dt, forces, config, execu
                 end
                 state.WellPotential[i] = Jutul.replace_value(state.WellPotential[i], potential)
                 if haskey(vfp_starts, (key, i))
-                    cond = FacilityVariablesForWell(facility, state, well; drop_ad = true)
+                    cond = FacilityVariablesForWell(facility, state, i; drop_ad = true)
                     vfp = schedule.vfp[i]
                     qv = value(state.WellReservoirVolumeRate[i])
                     density = vfp_mixture_density(cond, qv, facility.system.multiphase)

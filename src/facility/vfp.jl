@@ -139,12 +139,13 @@ end
 Invert the VFP curve in tubing head pressure at a fixed set of phase rates.
 
 The interpolant is piecewise affine in THP. Search all intervals for a root,
-including the end extrapolations, and select the closest root to the last
-accepted THP. The selected affine formula retains derivatives with respect to
-BHP and the rates. A unit-slope extension handles a single THP row and gives a
-finite continuation when a completely flat or folded curve has no root.
+including the end extrapolations. Minimize violation of the THP bound
+first, then distance to the last accepted THP. The selected affine formula
+retains derivatives with respect to BHP and the rates. A unit-slope extension
+handles a single THP row and gives a finite continuation when a completely
+flat or folded curve has no root.
 """
-function vfp_thp(vfp::WellVFP, bhp, qw, qo, qg, density, previous)
+function vfp_thp(vfp::WellVFP, bhp, qw, qo, qg, density, previous; direction = 0)
     at_thp = vfp_curve(vfp, qw, qo, qg)
     axis = vfp.table.thp
     target = bhp - vfp.pressure_offset - vfp_datum_correction(vfp, density)
@@ -152,7 +153,13 @@ function vfp_thp(vfp::WellVFP, bhp, qw, qo, qg, density, previous)
     p = pressure(1)
     closest = axis[1] + target - p
     closest_root = closest
-    distance = Inf
+    limit = vfp.thp_limit
+    bounded = direction != 0 && isfinite(limit)
+    function score(root)
+        violation = bounded ? max(0.0, direction*(value(root) - limit)) : 0.0
+        return (violation, abs(value(root) - previous))
+    end
+    best = (Inf, Inf)
     pressure_distance = abs(value(target - p))
     for i in 1:length(axis)-1
         plo, phi = axis[i], axis[i + 1]
@@ -167,20 +174,21 @@ function vfp_thp(vfp::WellVFP, bhp, qw, qo, qg, density, previous)
             in_segment = plo <= value(root) <= phi
             at_end = value(slope) > 0 &&
                 ((i == 1 && value(root) < plo) || (i == length(axis) - 1 && value(root) > phi))
-            if (in_segment || at_end) && abs(value(root) - previous) < distance
-                distance = abs(value(root) - previous)
+            if (in_segment || at_end) && score(root) < best
+                best = score(root)
                 closest_root = root
             end
         elseif abs(value(target - p)) <= 1e-5
-            root = clamp(previous, plo, phi)
-            if abs(root - previous) < distance
-                distance = abs(root - previous)
+            preferred = bounded && direction*(previous - limit) > 0 ? limit : previous
+            root = clamp(preferred, plo, phi)
+            if score(root) < best
+                best = score(root)
                 closest_root = root + target - p
             end
         end
         p = next
     end
-    return isfinite(distance) ? closest_root : closest
+    return isfinite(last(best)) ? closest_root : closest
 end
 
 function Jutul.update_equation_in_entity!(out, i, state, state0, eq::TubingHeadPressureEquation, model, dt, ldisc = nothing)
@@ -196,14 +204,14 @@ function Jutul.update_equation_in_entity!(out, i, state, state0, eq::TubingHeadP
         # A flowing VFP curve cannot give a shut-in tubing pressure.
         reference = zero(bhp)
     else
-        cond = FacilityVariablesForWell(model, state, well)
+        cond = FacilityVariablesForWell(model, state, i)
         previous = value(state0.TubingHeadPressure[i])
         if previous <= 0
             previous = isfinite(vfp.thp_limit) ? vfp.thp_limit : first(vfp.table.thp)
         end
         density = vfp_mixture_density(cond, state.WellReservoirVolumeRate[i], model.system.multiphase)
         reference = vfp_thp(vfp, bhp, cond.surface_aqueous_rate, cond.surface_liquid_rate,
-            cond.surface_vapor_rate, density, previous)
+            cond.surface_vapor_rate, density, previous; direction = ctrl isa ProducerControl ? -1 : 1)
     end
     out[1] = (thp - reference)/si_unit(:bar) + 0*state.SurfacePhaseRates[1, i] +
         0*state.WellReservoirVolumeRate[i] + 0*state.TotalSurfaceMassRate[i]

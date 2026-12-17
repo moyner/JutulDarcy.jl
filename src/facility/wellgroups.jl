@@ -138,10 +138,10 @@ Jutul.associated_entity(::ControlEquationWell) = Wells()
 Jutul.local_discretization(::ControlEquationWell, i) = nothing
 
 function Jutul.prepare_equation_in_entity!(i, eq::ControlEquationWell, eq_s, state, state0, model, dt)
-    well = model.domain.well_symbols[i]
-    cond = FacilityVariablesForWell(model, state, well, drop_ad = true)
     cfg = state.WellGroupConfiguration
     (model.domain.advanced || cfg.solving_potentials) && return nothing
+    well = model.domain.well_symbols[i]
+    cond = FacilityVariablesForWell(model, state, i, drop_ad = true)
     ctrl = operating_control(cfg, well)
     limits = current_limits(cfg, well)
     apply_well_limits!(cfg, model, state, limits, ctrl, well, cond)
@@ -151,7 +151,7 @@ function Jutul.update_equation_in_entity!(v, i, state, state0, eq::ControlEquati
     wcontroller = model.domain
     wcontroller::WellGroup
     well = wcontroller.well_symbols[i]
-    cond = FacilityVariablesForWell(model, state, well)
+    cond = FacilityVariablesForWell(model, state, i)
     cfg = state.WellGroupConfiguration
     ctrl = operating_control(cfg, well)
     if cfg.solving_potentials && !(ctrl isa DisabledControl)
@@ -208,6 +208,9 @@ function Jutul.update_equation_in_entity!(v, i, state, state0, eq::BottomHolePre
     v[1] = bhp*eq.scale
 end
 
+# Each stock-tank component occupies one surface phase in these systems.
+direct_surface_conversion(sys) = sys isa Union{SinglePhaseSystem, ImmiscibleSystem, StandardBlackOilSystem}
+
 Jutul.associated_entity(::SurfacePhaseRatesEquation) = Wells()
 Jutul.local_discretization(::SurfacePhaseRatesEquation, i) = nothing
 Jutul.number_of_equations_per_entity(fmodel::SimulationModel, eq::SurfacePhaseRatesEquation) = length(get_phases(fmodel.system))
@@ -223,6 +226,13 @@ function Jutul.update_equation_in_entity!(v, i, state, state0, eq::SurfacePhaseR
         volume_rate = q_t/ctrl.mixture_density
         for (ph, phase_fraction) in ctrl.phases
             v[ph] -= volume_rate*phase_fraction*eq.scale
+        end
+    elseif ctrl isa ProducerControl && model.domain.advanced && direct_surface_conversion(model.system.multiphase)
+        # The component balance already imposes q_c = mass_fraction_c*q_t.
+        # Avoid normalizing by total flow, which is singular at shut-in.
+        rhoS = reference_densities(model.system.multiphase)
+        for ph in eachindex(v)
+            v[ph] -= state.SurfaceComponentRates[ph, i]*eq.scale/rhoS[ph]
         end
     elseif !(ctrl isa DisabledControl)
         rhoS, S = surface_density_and_volume_fractions(state, i)
@@ -283,8 +293,15 @@ end
 
 function select_equations!(eqs, system::FacilitySystem, model::FacilityModel)
     eqs[:bottom_hole_pressure_equation] = BottomHolePressureEquation()
-    eqs[:surface_phase_rates_equation] = SurfacePhaseRatesEquation()
-    eqs[:surface_component_rates_equation] = SurfaceComponentRatesEquation()
+    phase = SurfacePhaseRatesEquation()
+    component = SurfaceComponentRatesEquation()
+    if model.domain.advanced
+        # Use the same residual units for the well rows and the group sums.
+        phase = SurfacePhaseRatesEquation(scale = group_rate_scale(Val(:phase)))
+        component = SurfaceComponentRatesEquation(scale = group_rate_scale(Val(:component)))
+    end
+    eqs[:surface_phase_rates_equation] = phase
+    eqs[:surface_component_rates_equation] = component
     eqs[:control_equation] = ControlEquationWell()
     if model.domain.advanced
         eqs[:well_reservoir_volume_rate] = WellReservoirVolumeRateEquation()

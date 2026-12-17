@@ -223,6 +223,18 @@ function audit_well_constraints!(ctx, model, f, force, previous)
         end
         direction = ctrl isa ProducerControl ? -1 : 1
         audit_bound!(ctx, well, :component_mass, sum(view(f.SurfaceComponentRates, :, i)), :eq, mass, :mass)
+        if ctrl isa InjectorControl
+            for ph in axes(f.SurfacePhaseRates, 1)
+                fraction = sum(x -> first(x) == ph ? last(x) : 0.0, ctrl.phases; init = 0.0)
+                audit_bound!(ctx, well, Symbol(:injection_phase_, ph),
+                    f.SurfacePhaseRates[ph, i], :eq, mass*fraction/ctrl.mixture_density)
+            end
+        elseif direct_surface_conversion(model.system.multiphase)
+            for (ph, rho) in enumerate(reference_densities(model.system.multiphase))
+                audit_bound!(ctx, well, Symbol(:surface_conversion_, ph),
+                    f.SurfacePhaseRates[ph, i], :eq, f.SurfaceComponentRates[ph, i]/rho)
+            end
+        end
         audit_bound!(ctx, well, :flow_direction, direction*mass, :min, 0.0, :mass)
         flowing = abs(mass) > ctx.atol.mass
         pressure_bound = direction == -1 ? :min : :max
@@ -250,7 +262,7 @@ function audit_well_constraints!(ctx, model, f, force, previous)
             if isfinite(vfp.thp_limit) && requested != :thp
                 active |= audit_bound!(ctx, well, :thp, thp, pressure_bound, vfp.thp_limit, :pressure)
             end
-            cond = FacilityVariablesForWell(model, f, well)
+            cond = FacilityVariablesForWell(model, f, i)
             rho = vfp_mixture_density(cond, f.WellReservoirVolumeRate[i], model.system.multiphase)
             bhp = vfp_bhp(vfp, thp, cond.surface_aqueous_rate, cond.surface_liquid_rate,
                 cond.surface_vapor_rate, rho)
@@ -264,7 +276,26 @@ function audit_well_constraints!(ctx, model, f, force, previous)
                 active |= audit_bound!(ctx, well, :allocation, q, :max, guide*m/(1-m))
             end
         end
-        if flowing && !active
+        if !flowing && !active
+            # Without a binding rate or allocation cap, zero flow requires
+            # a pressure bound that would force flow in the wrong direction.
+            # At shut-in THP itself is undefined. Convert the prescribed
+            # tubing limit to a BHP on the forward curve.
+            bhp = f.BottomHolePressure[i]
+            bound = requested == :bhp ? target.value : get(limits, :bhp, nothing)
+            margin = isnothing(bound) ? -Inf : direction*(bhp - bound)
+            if !isnothing(vfp)
+                thp = requested == :thp ? target.value : vfp.thp_limit
+                if isfinite(thp)
+                    cond = FacilityVariablesForWell(model, f, i)
+                    rho = vfp_mixture_density(cond, f.WellReservoirVolumeRate[i], model.system.multiphase)
+                    bound = vfp_bhp(vfp, thp, cond.surface_aqueous_rate, cond.surface_liquid_rate,
+                        cond.surface_vapor_rate, rho)
+                    margin = max(margin, direction*(bhp - bound))
+                end
+            end
+            audit_bound!(ctx, well, :shut_pressure_margin, margin, :min, 0.0, :pressure)
+        elseif !active
             # A flowing well must be held by at least one well or group bound.
             if requested in (:bhp, :thp)
                 actual = requested == :bhp ? f.BottomHolePressure[i] : f.TubingHeadPressure[i]

@@ -8,6 +8,11 @@ using Jutul, JutulDarcy, Test
     vfp = JD.WellVFP(table, 0.0, 1000.0, 0.0, 1.0, Inf)
     low = JD.vfp_thp(vfp, 3scale, 1.0, 0.0, 0.0, 1000.0, scale)
     high = JD.vfp_thp(vfp, 3scale, 1.0, 0.0, 0.0, 1000.0, 3scale)
+    bounded = JD.WellVFP(table, 0.0, 1000.0, 0.0, 1.0, 2scale)
+    inverse(p, previous, direction) = JD.vfp_thp(bounded, p, 1.0, 0.0, 0.0, 1000.0, previous; direction)
+    @test inverse(3scale, scale, -1) ≈ high
+    @test inverse(3scale, 3scale, 1) ≈ low
+    @test JD.ForwardDiff.derivative(p -> inverse(p, scale, -1), 3scale) ≈ -1/3
     @test low ≈ 1.5scale
     @test high ≈ 2.5scale
     @test JD.vfp_bhp(vfp, low, 1.0, 0.0, 0.0, 1000.0) ≈ 3scale
@@ -43,6 +48,7 @@ using Jutul, JutulDarcy, Test
     # The control residual remains regular even when the table has no THP slope.
     flat = merge(table, (values = scale.*[1.0 1.0 1.0; 2.0 2.0 2.0],))
     flat_vfp = JD.WellVFP(flat, 0.0, 1000.0, 0.0, 1.0, 2scale)
+    @test JD.vfp_thp(flat_vfp, 1.5scale, 1.0, 0.0, 0.0, 1000.0, scale; direction = -1) ≈ 2scale
     state = (WellReservoirVolumeRate = [0.001],)
     model = (system = (multiphase = ImmiscibleSystem((AqueousPhase(), LiquidPhase())),),)
     function excess(p, q, direction)
@@ -138,16 +144,57 @@ TSTEP
     @test audit.checks > 0
     @test_throws ArgumentError validate_facility_constraints(case, states[1:1])
     @test_throws ArgumentError validate_facility_constraints(case, states; rtol = -1)
+    p1 = findfirst(==(:P1), case.model[:Facility].domain.well_symbols)
+    @testset "Implicit derivatives at zero flow and across groups" begin
+        JD = JutulDarcy
+        model = case.model[:Facility]
+        eq = model.equations[:surface_phase_rates_equation]
+        function conversion(q)
+            state = (; WellGroupConfiguration = f[:WellGroupConfiguration],
+                TotalSurfaceMassRate = zeros(4), SurfacePhaseRates = zeros(2, 4),
+                SurfaceComponentRates = repeat([zero(q), q], 1, 4))
+            v = zeros(typeof(q), 2)
+            Jutul.update_equation_in_entity!(v, p1, state, nothing, eq, model, 1.0)
+            return v[2]/eq.scale
+        end
+        @test JD.ForwardDiff.derivative(conversion, 0.0) ≈ -1/800
+        @test conversion(-0.8) ≈ 0.001
+
+        # At the solution the normalized reinjection residual has a
+        # nonzero production derivative. VREP uses a frozen parameter.
+        function excess(limit, x)
+            state = (; GroupSurfacePhaseRates = [-x 1.0; 0.0 0.0],
+                GroupReservoirRates = [x 1.0], VoidageReplacementRate = [0.0, 1.0],
+                WellGroupConfiguration = (freeze_group_scale = false,))
+            return JD.group_limit_excess(limit, 2, state, model, 1)
+        end
+        rein = JD.FacilityGroupLimit(:wrat, 0.0; source = 1, source_factor = -0.5)
+        vrep = JD.FacilityGroupLimit(:vrep, 0.5; source = 1)
+        resv = JD.FacilityGroupLimit(:resv, 3.0; other_injection = [1])
+        for (limit, sensitivity) in ((rein, -0.5), (vrep, 0.0), (resv, 1/3))
+            @test iszero(excess(limit, 2.0))
+            @test JD.ForwardDiff.derivative(x -> excess(limit, x), 2.0) ≈ sensitivity
+        end
+    end
+    # An open well cannot stop without a pressure or allocation constraint.
+    starved = deepcopy(states)
+    sf = starved[1][:Facility]
+    sf[:TotalSurfaceMassRate][p1] = 0.0
+    sf[:SurfacePhaseRates][:, p1] .= 0.0
+    sf[:SurfaceComponentRates][:, p1] .= 0.0
+    sf[:BottomHolePressure][p1] = 200e5
+    failed = validate_facility_constraints(case, starved; io = nothing)
+    @test any(d -> d.name == :P1 && d.constraint == :shut_pressure_margin, failed.deviations)
     # A stale group total must not hide excess flow from a well. Independently
     # damage another stored total and check the report time and printed units.
     damaged = deepcopy(states)
-    p1 = findfirst(==(:P1), case.model[:Facility].domain.well_symbols)
     damaged[1][:Facility][:SurfacePhaseRates][2, p1] -= 20/86400
     damaged[2][:Facility][:GroupSurfaceComponentRates][1, prod] += 2
     damaged[2][:Facility][:BottomHolePressure][p1] = 50e5
     out = IOBuffer()
     failed = validate_facility_constraints(case, damaged; io = out)
     @test !failed.valid
+    @test any(d -> d.name == :P1 && d.constraint == :surface_conversion_2, failed.deviations)
     @test any(d -> d.step == 1 && d.name == :CHILD_PRODUCTION && d.constraint == :orat, failed.deviations)
     @test any(d -> d.step == 2 && d.name == :PROD_PRODUCTION && d.constraint == :component_balance_1, failed.deviations)
     @test any(d -> d.name == :P1 && d.constraint == :bhp && d.time == sum(case.dt), failed.deviations)

@@ -163,19 +163,15 @@ function cross_term_total_surface_mass_rate_and_mixture(
         facility, well, state_facility, state_well, well_symbol, pos, cell; effective = true)
     cfg = state_facility.WellGroupConfiguration
     ctrl = operating_control(cfg, well_symbol)
-    q_t = facility_surface_mass_rate_for_well(
-        facility,
-        well_symbol,
-        state_facility,
-        effective = effective
-    )
-    # Hack for sparsity detection
-    # bhp = bottom_hole_pressure(state_well)
+    q_t = state_facility.TotalSurfaceMassRate[pos]
+    if effective
+        q_t = effective_surface_rate(q_t, ctrl)
+    end
+    # Register dependencies for both well roles during sparsity detection.
     bhp = state_facility[:BottomHolePressure][pos]
-    ph = state_facility[:TotalSurfaceMassRate][pos]
     ph2 = state_facility[:SurfacePhaseRates][1, pos]
     total_mass = state_well.TotalMasses[1, cell]
-    q_t += 0*bhp + 0*ph + 0*total_mass + 0*ph2
+    q_t += 0*bhp + 0*total_mass + 0*ph2
     if isa(ctrl, InjectorControl)
         if value(q_t) < 0
             @warn "Injector $well_symbol is producing?"
