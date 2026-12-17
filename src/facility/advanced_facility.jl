@@ -2,20 +2,31 @@ struct FacilityGroupLimit
     quantity::Symbol
     value::Float64
     source::Int
+    source_factor::Float64
     other_injection::Vector{Int}
 end
 
-struct FacilityGuideRate
+Base.@kwdef struct FacilityGuideRate
     phase::Symbol
     coefficients::NTuple{6, Float64}
+    interval::Float64 = 0.0
+    allow_increase::Bool = true
+    damping::Float64 = 1.0
+    liquid_unit::Float64 = 1.0
+    gas_unit::Float64 = 1.0
 end
 
-FacilityGroupLimit(quantity, value, source = 0) = FacilityGroupLimit(quantity, value, source, Int[])
+function FacilityGroupLimit(quantity, value; source = 0, source_factor = 0.0, other_injection = Int[])
+    return FacilityGroupLimit(quantity, value, source, source_factor, other_injection)
+end
 
 struct FacilitySchedule <: AbstractFacilitySchedule
     members::Vector{Vector{Int}}
     children::Vector{Vector{Int}}
     efficiency::Vector{Float64}
+    # Product of the physical ancestor efficiencies, independent of whether
+    # those groups participate in allocation.
+    well_group_efficiency::Vector{Float64}
     control_parent::Vector{Int}
     limits::Vector{Vector{FacilityGroupLimit}}
     group_guide::Vector{Float64}
@@ -71,6 +82,15 @@ well_rate_for_group(state, ::Val{:reservoir}, _, i) = state.WellReservoirVolumeR
 group_rate_scale(::Val{:component}) = 1.0
 group_rate_scale(::Union{Val{:phase}, Val{:reservoir}}) = si_unit(:day)
 
+function local_well_efficiency(cfg, domain, i)
+    control = operating_control(cfg, domain.well_symbols[i])
+    control isa DisabledControl && return 0.0
+    # The flow cross term uses the full uptime to FIELD. Each group balance
+    # applies the child group's own uptime, so only WEFAC belongs here.
+    schedule = cfg.schedule
+    return isnothing(schedule) ? control.factor : control.factor/schedule.well_group_efficiency[i]
+end
+
 function Jutul.update_equation_in_entity!(out, g, state, state0, eq::GroupRateBalance{K}, model, dt, ldisc = nothing) where K
     kind = Val(K)
     cfg = state.WellGroupConfiguration
@@ -87,9 +107,11 @@ function Jutul.update_equation_in_entity!(out, g, state, state0, eq::GroupRateBa
     for c in eachindex(out)
         r = rates[c, g]
         for w in wells
-            if !(operating_control(cfg, domain.well_symbols[w]) isa DisabledControl)
-                r -= well_rate_for_group(state, kind, c, w)
-            end
+            # Legacy component rates already include the well factor.
+            ctrl = operating_control(cfg, domain.well_symbols[w])
+            ctrl isa DisabledControl && continue
+            factor = K == :component && !domain.advanced ? 1.0 : local_well_efficiency(cfg, domain, w)
+            r -= factor*well_rate_for_group(state, kind, c, w)
         end
         if !isnothing(schedule) && !cfg.solving_potentials
             for child in schedule.children[g]
@@ -109,20 +131,42 @@ function Jutul.update_equation_in_entity!(out, g, state, state0, eq::GroupRateBa
     return out
 end
 
-function facility_guide_rate(formula::FacilityGuideRate, qw, qo, qg)
-    if formula.phase == :OIL
-        rate, water, other = qo, qw, qg
+function facility_guide_rate(formula::FacilityGuideRate, qw, qo, qg, qr)
+    # The coefficients (including exponents) are fitted to deck rates
+    # and ratios. In particular a FIELD GOR is in Mscf/STB.
+    qw /= formula.liquid_unit
+    qo /= formula.liquid_unit
+    qg /= formula.gas_unit
+    if formula.phase in (:OIL, :RES)
+        rate = formula.phase == :OIL ? qo : qr/formula.liquid_unit
+        water, other = qw/max(qo, 1e-15), qg/max(qo, 1e-15)
     elseif formula.phase == :LIQ
-        rate, water, other = qo + qw, qw, qg
+        rate = qo + qw
+        water, other = qw/max(rate, 1e-15), qg/max(rate, 1e-15)
     else
-        rate, water, other = qg, qw, qo
+        rate = qg
+        water, other = qw/max(qw + qo, 1e-15), qo/max(qg, 1e-15)
     end
     rate <= 0 && return 0.0
     a, b, c, d, e, f = formula.coefficients
     denom = b
-    !iszero(c) && (denom += c*(water/rate)^d)
-    !iszero(e) && (denom += e*(other/rate)^f)
-    return denom > 0 ? rate^a/denom : 0.0
+    !iszero(c) && (denom += c*water^d)
+    !iszero(e) && (denom += e*other^f)
+    unit = formula.phase == :GAS ? formula.gas_unit : formula.liquid_unit
+    return denom > 0 ? unit*rate^a/denom : 0.0
+end
+
+function guide_rate_sample(formula, time, current, previous)
+    if !isnothing(previous)
+        elapsed = time - previous.time
+        # Retrying an outer step must not damp a second time.
+        (elapsed == 0 || elapsed < formula.interval) && return previous
+        if !formula.allow_increase
+            current = min(previous.rate, current)
+        end
+        current = previous.rate + formula.damping*(current - previous.rate)
+    end
+    return GuideRateSample(time, current)
 end
 
 function facility_allocation_guides(state, domain, schedule)
@@ -133,17 +177,23 @@ function facility_allocation_guides(state, domain, schedule)
         control = operating_control(cfg, name)
         (control isa DisabledControl || is_zero_rate_control(control)) && continue
         specified = schedule.well_guide[well]
-        guide = specified > 0 ? specified : guide_potential(state, well)
+        if specified > 0
+            guide = specified
+        elseif haskey(cfg.guide_samples, name)
+            guide = cfg.guide_samples[name].rate
+        else
+            guide = guide_potential(state, well)
+        end
         guides[well] = guide*schedule.well_guide_scale[well]
     end
-    explicit_guides = any(>(0), schedule.group_guide) || any(>(0), schedule.well_guide)
+    explicit_guides = !isempty(cfg.guide_samples) || any(>(0), schedule.group_guide) || any(>(0), schedule.well_guide)
     explicit_guides || return guides
 
     # A group's specified guide sets its share at the parent. Rescale its
     # participating wells together to preserve the allocation within it.
     factors = ones(length(schedule.children))
     function group_potential(g)
-        physical = sum(w -> guides[w] > 0 ? guide_potential(state, w) : 0.0,
+        physical = sum(w -> guides[w] > 0 ? local_well_efficiency(cfg, domain, w)*guide_potential(state, w) : 0.0,
             schedule.members[g]; init = 0.0)
         for child in schedule.children[g]
             if schedule.control_parent[child] == g
@@ -153,7 +203,7 @@ function facility_allocation_guides(state, domain, schedule)
         return physical
     end
     function group_guide(g, reference_rate)
-        total = sum(w -> guides[w], schedule.members[g]; init = 0.0)
+        total = sum(w -> local_well_efficiency(cfg, domain, w)*guides[w], schedule.members[g]; init = 0.0)
         for child in schedule.children[g]
             if schedule.control_parent[child] == g
                 total += schedule.efficiency[child]*group_guide(child, reference_rate)
@@ -195,10 +245,12 @@ function seed_group_multipliers!(state, model)
     isempty(cfg.group_control_scale) || return nothing
     m = state.GroupRateMultiplier
     guides = zeros(length(m))
+    basis = fill(:rate, length(m))
     for (well, g) in enumerate(schedule.well_group)
-        contribution = well_guides[well]
+        contribution = local_well_efficiency(cfg, model.domain, well)*well_guides[well]
         while g != 0
             guides[g] += contribution
+            basis[g] = schedule.well_basis[well]
             contribution *= schedule.efficiency[g]
             g = schedule.control_parent[g]
         end
@@ -209,14 +261,23 @@ function seed_group_multipliers!(state, model)
         guide = guides[g]
         guide <= 0 && continue
         for limit in schedule.limits[g]
-            if limit.quantity == :vrep
-                target = value(state.VoidageReplacementRate[g])
-            elseif limit.quantity == :resv
-                target = limit.value - value(other_injection_rate(state, limit))
-            elseif limit.source != 0
-                target = -limit.value*value(advanced_group_rate(model, state, limit.source, limit.quantity))
-            else
-                target = limit.value
+            target = value(group_target_rate(limit, g, state, model))
+            if limit.quantity == :resv
+                target -= value(other_injection_rate(state, limit))
+            end
+            # A secondary gas cap on an oil allocation, for example, must
+            # be compared to the guide in oil units. Use the last flowing
+            # composition for this initial guess only. Each constraint is
+            # still evaluated on its own phase in the Newton system.
+            quantity = limit.quantity == :vrep ? :resv : limit.quantity
+            if quantity != basis[g]
+                q = abs(value(advanced_group_rate(model, state, g, quantity)))
+                ref = abs(value(advanced_group_rate(model, state, g, basis[g])))
+                if q > 0 && ref > 0
+                    target *= ref/q
+                elseif target > 0
+                    continue
+                end
             end
             target = max(target, 0.0)
             guess[g] = min(guess[g], target/(guide + target))
@@ -267,24 +328,32 @@ function advanced_group_rate(model, state, g, quantity)
     return facility_phase_rate(model, state.GroupSurfacePhaseRates, g, quantity)
 end
 
-function group_limit_excess(limit, g, state, model, direction)
-    quantity = limit.quantity
-    if quantity == :vrep
-        target = state.VoidageReplacementRate[g]
-        quantity = :resv
-    elseif limit.source != 0
-        # Reinjection follows the source group's current surface production.
-        target = -limit.value*advanced_group_rate(model, state, limit.source, quantity)
-    else
-        target = limit.value
+function group_target_rate(limit, g, state, model)
+    if limit.quantity == :vrep
+        return state.VoidageReplacementRate[g]
+    elseif limit.source == 0
+        return limit.value
     end
+    # Reinjection and net sales are affine in another group's signed rate.
+    # Keep that dependency in the Jacobian, including across streams.
+    source = advanced_group_rate(model, state, limit.source, limit.quantity)
+    return max(limit.value + limit.source_factor*source, 0.0)
+end
+
+function group_limit_excess(limit, g, state, model, direction)
+    target = group_target_rate(limit, g, state, model)
+    quantity = limit.quantity == :vrep ? :resv : limit.quantity
     rate = direction*advanced_group_rate(model, state, g, quantity)
     if limit.quantity == :resv
         # Other phases count against the total reservoir-volume cap. The
         # group multiplier allocates the remaining capacity to the make-up phase.
         rate += other_injection_rate(state, limit)
     end
-    return (rate - target)/max(abs(target), 1/si_unit(:day))
+    # A source-dependent target changes both the constraint and its
+    # normalization. The fixed-reservoir solver can lag the normalization
+    # in its Jacobian without changing the residual or the physical target.
+    scale = state.WellGroupConfiguration.freeze_group_scale ? value(target) : target
+    return (rate - target)/max(abs(scale), 1/si_unit(:day))
 end
 
 function other_injection_rate(state, limit)
@@ -432,7 +501,7 @@ function update_voidage_replacement!(state, schedule::FacilitySchedule)
             if limit.quantity == :vrep
                 production = value(state.GroupReservoirRates[1, limit.source])
                 other_injection = value(other_injection_rate(state, limit))
-                target = max(-limit.value*production - other_injection, 0.0)
+                target = max(limit.source_factor*production - other_injection, 0.0)
                 r = state.VoidageReplacementRate[g]
                 state.VoidageReplacementRate[g] = Jutul.replace_value(r, target)
             end

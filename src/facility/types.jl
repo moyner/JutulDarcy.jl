@@ -126,8 +126,8 @@ struct FacilityGroups <: JutulEntity end
 Rate potential evaluated at the well's BHP limit with the reservoir held fixed.
 The potential uses the allocation rate basis for a group-controlled well and
 the requested rate basis for an individually rate-controlled well. Individually
-pressure-controlled wells use mass rate. A configured producer guide-rate
-formula evaluates the BHP-limited phase rates for its allocation potential.
+pressure-controlled wells use mass rate. Guide-rate formulas and damping
+affect allocation only and do not change the reported physical potential.
 """
 struct WellPotential <: ScalarVariable end
 Jutul.associated_entity(::WellPotential) = Wells()
@@ -970,8 +970,8 @@ struct InjectorControl{T, R, P, M, E, TR} <: WellControlForce
     end
 end
 
-function replace_target(f::InjectorControl, target, temperature = f.temperature)
-    _, fact, den, T = Base.promote(target.value, f.factor, f.mixture_density, temperature)
+function replace_target(f::InjectorControl, target, temperature = f.temperature; factor = f.factor)
+    _, fact, den, T = Base.promote(target.value, factor, f.mixture_density, temperature)
     return InjectorControl(
         target,
         f.injection_mixture,
@@ -1040,8 +1040,8 @@ default_limits(f::ProducerControl{T}) where T<:SurfaceVolumeTarget = merge((bhp 
 default_limits(f::ProducerControl{T}) where T<:TotalMassRateTarget = merge((bhp = DEFAULT_MINIMUM_PRESSURE,), as_limit(f.target)) # 1 atm
 default_limits(f::ProducerControl{T}) where T<:BottomHolePressureTarget = merge((rate_lower = -MIN_ACTIVE_WELL_RATE,), as_limit(f.target))
 
-function replace_target(f::ProducerControl, target)
-    return ProducerControl(target, factor = f.factor, bhp_limit_scale = f.bhp_limit_scale, check = false)
+function replace_target(f::ProducerControl, target; factor = f.factor)
+    return ProducerControl(target, factor = factor, bhp_limit_scale = f.bhp_limit_scale, check = false)
 end
 
 # A zero total-rate target closes the surface connection while retaining the
@@ -1055,6 +1055,11 @@ end
 effective_surface_rate(qts, ::DisabledControl) = qts
 effective_surface_rate(qts, c::Union{InjectorControl, ProducerControl}) = qts*c.factor
 
+struct GuideRateSample
+    time::Float64
+    rate::Float64
+end
+
 mutable struct WellGroupConfiguration{T, O, L}
     const operating_controls::T # Currently operating control
     const requested_controls::O # The requested control (which may be different if limits are hit)
@@ -1062,12 +1067,15 @@ mutable struct WellGroupConfiguration{T, O, L}
     step_index::Int             # Internal book-keeping of what step we are at
     schedule::Union{Nothing, AbstractFacilitySchedule}
     solving_potentials::Bool
+    freeze_group_scale::Bool
     group_control_scale::Vector{Float64}
     well_allocation_guides::Vector{Float64}
+    guide_samples::Dict{Symbol, GuideRateSample}
     function WellGroupConfiguration(; operating, limits, requested = operating, step = 0,
-            schedule = nothing, group_control_scale = Float64[], well_allocation_guides = Float64[])
+            schedule = nothing, group_control_scale = Float64[], well_allocation_guides = Float64[],
+            guide_samples = Dict{Symbol, GuideRateSample}())
         new{typeof(operating), typeof(requested), typeof(limits)}(
-            operating, requested, limits, step, schedule, false, group_control_scale, well_allocation_guides)
+            operating, requested, limits, step, schedule, false, false, group_control_scale, well_allocation_guides, guide_samples)
     end
 end
 
@@ -1101,7 +1109,8 @@ function Base.copy(c::WellGroupConfiguration)
         step = c.step_index,
         schedule = c.schedule,
         group_control_scale = copy(c.group_control_scale),
-        well_allocation_guides = copy(c.well_allocation_guides)
+        well_allocation_guides = copy(c.well_allocation_guides),
+        guide_samples = copy(c.guide_samples)
     )
 end
 
@@ -1122,8 +1131,10 @@ function Jutul.update_values!(old::WellGroupConfiguration, new::WellGroupConfigu
     old.step_index = new.step_index
     old.schedule = new.schedule
     old.solving_potentials = new.solving_potentials
+    old.freeze_group_scale = new.freeze_group_scale
     old.group_control_scale = copy(new.group_control_scale)
     old.well_allocation_guides = copy(new.well_allocation_guides)
+    old.guide_samples = copy(new.guide_samples)
     return old
 end
 

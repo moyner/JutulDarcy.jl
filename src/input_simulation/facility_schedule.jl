@@ -13,7 +13,7 @@ function deck_facility_group_symbols(schedule)
         for record in get(step, "GRUPTREE", [])
             union!(names, Symbol.(record[1:2]))
         end
-        for key in ("WELSPECS", "GCONPROD", "GCONINJE", "GEFAC")
+        for key in ("WELSPECS", "GCONPROD", "GCONINJE", "GEFAC", "GCONSALE", "GCONSUMP")
             ix = key == "WELSPECS" ? 2 : 1
             for record in get(step, key, [])
                 push!(names, Symbol(record[ix]))
@@ -71,17 +71,52 @@ function deck_injection_limits(record, group_position)
             name = isempty(name) ? group : name
             source = group_position[deck_group_symbol(name, DECK_PRODUCTION)]
         end
+        other = Int[]
         if quantity in (:resv, :vrep)
             other = [group_position[deck_group_symbol(group, ph)]
                 for ph in DECK_FACILITY_STREAMS if ph != stream && ph != DECK_PRODUCTION]
-            push!(limits, FacilityGroupLimit(quantity, v, source, other))
-        else
-            push!(limits, FacilityGroupLimit(quantity, v, source))
         end
+        push!(limits, FacilityGroupLimit(quantity, source == 0 ? v : 0.0;
+            source, source_factor = source == 0 ? 0.0 : -v, other_injection = other))
     end
     basis = mode in ("RESV", "VREP") ? :resv : surface
     guide = record[10] in ("RATE", "RESV") ? record[9] : 0.0
     return (; limits, basis, responds = record[8] != "NO" || mode == "FLD", guide)
+end
+
+function apply_gas_sales!(limits, positions, sales, consumption)
+    # For signed production P <= 0 and injection I >= 0, net sales are
+    # -available*P + imports - fuel - I. Use injection to meet the sales
+    # target and curtail production only if the upper sales bound binds.
+    for intervals in limits
+        for (i, limit) in enumerate(intervals)
+            if limit.quantity == :grat && limit.source != 0
+                available, net = get(consumption, limit.source, (1.0, 0.0))
+                fraction = -limit.source_factor
+                intervals[i] = FacilityGroupLimit(:grat, fraction*net;
+                    source = limit.source, source_factor = -fraction*available)
+            end
+        end
+    end
+    for (name, rec) in sales
+        _, target, upper, lower, action = rec
+        prod = positions[deck_group_symbol(name, DECK_PRODUCTION)]
+        inj = positions[deck_group_symbol(name, :GAS)]
+        if target < 0
+            push!(limits[inj], FacilityGroupLimit(:grat, 0.0))
+            continue
+        end
+        isfinite(target) && 0 <= lower <= target <= upper ||
+            throw(ArgumentError("Invalid sales target or bounds for $name."))
+        action in ("NONE", "RATE") || throw(ArgumentError("Unsupported GCONSALE action $action."))
+        available, net = get(consumption, prod, (1.0, 0.0))
+        push!(limits[inj], FacilityGroupLimit(:grat, net - target;
+            source = prod, source_factor = -available))
+        if action == "RATE" && isfinite(upper) && available > 0
+            push!(limits[prod], FacilityGroupLimit(:grat, (upper - net)/available;
+                source = inj, source_factor = 1/available))
+        end
+    end
 end
 
 function deck_well_vfp_record(key, rec)
@@ -90,7 +125,8 @@ function deck_well_vfp_record(key, rec)
             thp_control = rec[2] == "OPEN" && rec[3] == "THP")
     elseif key == "WCONHIST"
         lift = rec[8] isa Number ? rec[8] : something(tryparse(Float64, rec[8]), 0.0)
-        return (injection = false, table = Int(rec[7]), lift, limit = Inf,
+        limit = rec[3] == "THP" ? rec[9] : Inf
+        return (injection = false, table = Int(rec[7]), lift, limit,
             thp_control = rec[2] == "OPEN" && rec[3] == "THP")
     elseif key == "WCONINJE"
         return (injection = true, table = Int(rec[9]), lift = 0.0, limit = rec[8],
@@ -117,6 +153,8 @@ function parse_facility_schedules(model, data)
     streams = Dict{Symbol, Symbol}()
     production = Dict{Symbol, Any}()
     injection = Dict{Symbol, Any}()
+    sales = Dict{Symbol, Vector{Any}}()
+    consumption = Dict{Int, Tuple{Float64, Float64}}()
     guides = Dict{Symbol, Any}()
     guide_formula = nothing
     table_by_well = Dict{Symbol, Any}()
@@ -139,9 +177,16 @@ function parse_facility_schedules(model, data)
         if haskey(step, "GUIDERAT")
             rec = step["GUIDERAT"]
             phase = Symbol(rec[2])
-            phase in (:NONE, :OIL, :LIQ, :GAS) ||
+            phase in (:NONE, :OIL, :LIQ, :GAS, :RES) ||
                 throw(ArgumentError("GUIDERAT phase $phase is unsupported."))
-            guide_formula = phase == :NONE ? nothing : FacilityGuideRate(phase, Tuple(Float64.(rec[3:8])))
+            rec[1] >= 0 && 0 <= rec[10] <= 1 ||
+                throw(ArgumentError("Invalid GUIDERAT calculation interval or damping factor."))
+            units = GeoEnergyIO.InputParser.current_unit_system(data)
+            guide_formula = phase == :NONE ? nothing : FacilityGuideRate(;
+                phase, coefficients = Tuple(Float64.(rec[3:8])), interval = rec[1],
+                allow_increase = rec[9] == "YES", damping = rec[10],
+                liquid_unit = convert_between_unit_systems(1.0, :liquid_rate_surface; from = units),
+                gas_unit = convert_between_unit_systems(1.0, :gas_rate_surface; from = units))
         end
         for rec in get(step, "GRUPTREE", [])
             tree[Symbol(rec[1])] = Symbol(rec[2])
@@ -150,6 +195,7 @@ function parse_facility_schedules(model, data)
             membership[Symbol(rec[1])] = Symbol(rec[2])
         end
         for rec in get(step, "GEFAC", [])
+            0 < rec[2] <= 1 || throw(ArgumentError("GEFAC for $(rec[1]) must be in (0, 1]."))
             factors[Symbol(rec[1])] = rec[2]
         end
         for rec in get(step, "GCONPROD", [])
@@ -158,6 +204,19 @@ function parse_facility_schedules(model, data)
         for rec in get(step, "GCONINJE", [])
             id = deck_group_symbol(rec[1], deck_injection_stream(rec[2]))
             injection[id] = deck_injection_limits(rec, positions)
+            name = Symbol(rec[1])
+            if rec[2] == "GAS" && haskey(sales, name) && sales[name][2] < 0
+                delete!(sales, name)
+            end
+        end
+        for rec in get(step, "GCONSALE", [])
+            sales[Symbol(rec[1])] = rec
+        end
+        for (name, fuel, imports, node) in get(step, "GCONSUMP", [])
+            isempty(node) || throw(ArgumentError("GCONSUMP network nodes are unsupported."))
+            fuel >= -1 && imports >= 0 || throw(ArgumentError("Invalid GCONSUMP rates for $name."))
+            prod = positions[deck_group_symbol(name, DECK_PRODUCTION)]
+            consumption[prod] = (1 + min(fuel, 0.0), imports - max(fuel, 0.0))
         end
         for rec in get(step, "WGRUPCON", [])
             guides[Symbol(rec[1])] = rec
@@ -173,9 +232,21 @@ function parse_facility_schedules(model, data)
             elseif key == "WELTARG"
                 for rec in records
                     well = Symbol(rec[1])
-                    if rec[2] == "THP" && haskey(table_by_well, well)
-                        table_by_well[well] = merge(table_by_well[well], (limit = rec[3],))
+                    mode, setting = rec[2:3]
+                    mode in ("THP", "VFP", "LIFT") || continue
+                    spec = get(table_by_well, well, nothing)
+                    isnothing(spec) && throw(ArgumentError("WELTARG $mode for $well requires a previous well control."))
+                    if mode == "VFP"
+                        isinteger(setting) && setting >= 0 ||
+                            throw(ArgumentError("Invalid WELTARG VFP table number $setting for $well."))
+                        spec = merge(spec, (table = Int(setting),))
+                    elseif mode == "LIFT"
+                        spec.injection && throw(ArgumentError("WELTARG LIFT is only valid for producers."))
+                        spec = merge(spec, (lift = setting,))
+                    else
+                        spec = merge(spec, (limit = setting,))
                     end
+                    table_by_well[well] = spec
                 end
             end
         end
@@ -194,7 +265,7 @@ function parse_facility_schedules(model, data)
             stream = Symbol(String(group_key)[nextind(String(group_key), split_at):end])
             entry = get(stream == DECK_PRODUCTION ? production : injection, group_key, nothing)
             if !isnothing(entry)
-                group_limits[g] = entry.limits
+                append!(group_limits[g], entry.limits)
                 basis[g] = entry.basis
                 group_guide[g] = entry.guide
             end
@@ -207,6 +278,7 @@ function parse_facility_schedules(model, data)
                 efficiency[g] = get(factors, name, 1.0)
             end
         end
+        apply_gas_sales!(group_limits, positions, sales, consumption)
         for name in keys(tree)
             visited = Set([name])
             parent = get(tree, name, :FIELD)
@@ -218,6 +290,7 @@ function parse_facility_schedules(model, data)
         end
         members = [Int[] for _ in 1:ng]
         well_group = zeros(Int, nw)
+        well_group_efficiency = ones(nw)
         well_basis = fill(:rate, nw)
         well_guide = fill(-1.0, nw)
         well_guide_scale = ones(nw)
@@ -226,6 +299,11 @@ function parse_facility_schedules(model, data)
             stream = get(streams, name, DECK_PRODUCTION)
             g = positions[deck_group_symbol(membership[name], stream)]
             push!(members[g], w)
+            group = membership[name]
+            while group != :FIELD
+                well_group_efficiency[w] *= get(factors, group, 1.0)
+                group = get(tree, group, :FIELD)
+            end
             guide = get(guides, name, nothing)
             if isnothing(guide) || guide[2] != "NO"
                 parent = g
@@ -258,7 +336,8 @@ function parse_facility_schedules(model, data)
                 vfp[w] = WellVFP(table, lift, depth[w], dp, scale, limit)
             end
         end
-        push!(out, FacilitySchedule(members, children, efficiency, control_parent, group_limits, group_guide,
+        push!(out, FacilitySchedule(members, children, efficiency, well_group_efficiency,
+            control_parent, group_limits, group_guide,
             well_group, well_basis, well_guide, well_guide_scale, vfp, guide_formula))
     end
     facility_schedule_stencils!(domain, out)

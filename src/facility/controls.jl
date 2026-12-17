@@ -34,6 +34,9 @@ function Jutul.update_before_step_multimodel_backend!(
         if cfg.schedule !== schedule
             cfg.group_control_scale = Float64[]
             cfg.well_allocation_guides = Float64[]
+            if isnothing(schedule) || isnothing(cfg.schedule) || schedule.guide_formula != cfg.schedule.guide_formula
+                empty!(cfg.guide_samples)
+            end
         end
         cfg.schedule = schedule
     end
@@ -591,7 +594,7 @@ function get_control_target_value(ctrl, target::GroupRateTarget, cond, well, mod
     if has_group_rates
         quantity = translate_target_to_symbol(rate_target, shortname = true)
         val -= facility_phase_rate(model, state.GroupSurfacePhaseRates, group_position, quantity)
-        val += well_target_value(ctrl, rate_target, cond, well, model, state)
+        val += ctrl.factor*well_target_value(ctrl, rate_target, cond, well, model, state)
     end
     group_potential = 0.0
     for w in d.group_to_wells[group]
@@ -609,9 +612,9 @@ function get_control_target_value(ctrl, target::GroupRateTarget, cond, well, mod
         # its actual rate, just like a member at an individual well limit.
         other_is_group = other_control.target isa GroupRateTarget &&
             translate_target_to_symbol(other_control.target) == translate_target_to_symbol(target)
-        other_rate = well_target_value(other_control, rate_target, other_cond, w, model, state)
+        other_rate = other_control.factor*well_target_value(other_control, rate_target, other_cond, w, model, state)
         if other_is_group
-            group_potential += use_potentials ? guide_potential(state, other_cond.idx) : 1.0
+            group_potential += other_control.factor*(use_potentials ? guide_potential(state, other_cond.idx) : 1.0)
             if has_group_rates
                 val += other_rate
             end
@@ -630,7 +633,9 @@ function get_control_target_value(ctrl, target::GroupRateTarget, cond, well, mod
     self_potential = use_potentials ? guide_potential(state, cond.idx) : 1.0
     # Each potential is strictly positive, including at zero rate or a BHP
     # bound. A denominator floor would lose part of the group target there.
-    fraction = self_potential / (self_potential + group_potential)
+    # The group consumes effective rates but the well equation targets the
+    # instantaneous rate while flowing.
+    fraction = self_potential / (ctrl.factor*self_potential + group_potential)
     return fraction * val
 end
 

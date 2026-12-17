@@ -869,6 +869,21 @@ function parse_forces(model, datafile, sys, wells, controls, limits, cstep, dt, 
             end
             ctrl_s[Symbol(k)] = v
         end
+        if !isnothing(schedules)
+            # Match the WEFAC treatment in parse_schedule. Scaling both the
+            # connection and the surface source preserves flowing drawdown
+            # while the reservoir sees the time-averaged field withdrawal.
+            for (j, name) in enumerate(model[:Facility].domain.well_symbols)
+                factor = schedules[i].well_group_efficiency[j]
+                control = ctrl_s[name]
+                (isone(factor) || control isa DisabledControl) && continue
+                ctrl_s[name] = replace_target(control, control.target; factor = factor*control.factor)
+                wf = wforce[name]
+                n = length(physical_representation(model[name]).perforations.reservoir)
+                weights = isnothing(wf.mask) ? fill(factor, n) : factor.*wf.mask.values
+                wforce[name] = merge(wf, (mask = PerforationMask(weights),))
+            end
+        end
         lim_s = Dict{Symbol, Any}()
         for (k, v) in pairs(lim)
             lim_s[Symbol(k)] = v
@@ -2192,7 +2207,8 @@ function parse_control_steps(runspec, props, schedule, sys; advanced_facility = 
                 end
             elseif key == "WELTARG"
                 for wk in kword
-                    if advanced_facility && wk[2] == "THP" && !(controls[wk[1]].target isa TubingHeadPressureTarget)
+                    if advanced_facility && (wk[2] in ("VFP", "LIFT") ||
+                            (wk[2] == "THP" && !(controls[wk[1]].target isa TubingHeadPressureTarget)))
                         # The table and its limits are carried by the facility schedule.
                         continue
                     end
@@ -2208,7 +2224,7 @@ function parse_control_steps(runspec, props, schedule, sys; advanced_facility = 
             elseif key == "TUNING"
                 # Initial settings are applied in setup_reservoir_simulator.
             elseif key in skip || key in ("GRUPTREE", "GCONPROD", "GCONINJE", "WGRUPCON") ||
-                    (advanced_facility && key in ("VFPPROD", "VFPINJ", "WVFPDP", "GEFAC", "GUIDERAT"))
+                    (advanced_facility && key in ("VFPPROD", "VFPINJ", "WVFPDP", "GEFAC", "GUIDERAT", "GCONSALE", "GCONSUMP"))
                 # Already handled
             elseif key == "WSEGVALV"
                 for rec in kword
@@ -2246,14 +2262,16 @@ function parse_control_steps(runspec, props, schedule, sys; advanced_facility = 
                 controls[name] = active_controls[name]
             end
         end
-        # Temperature/tracer-only updates must also change existing injectors.
+        # Apply property changes even in steps with no new well controls.
         for (name, ctrl) in controls
             if ctrl isa InjectorControl
                 tracer_values = data_file_tracer_values(active_tracers, polymer[name], tracer_concentrations[name])
                 controls[name] = InjectorControl(ctrl.target, ctrl.injection_mixture;
                     density = ctrl.mixture_density, phases = ctrl.phases,
                     temperature = well_temp[name], enthalpy = ctrl.enthalpy,
-                    factor = ctrl.factor, tracers = tracer_values)
+                    factor = well_factor[name], tracers = tracer_values)
+            elseif ctrl isa ProducerControl && ctrl.factor != well_factor[name]
+                controls[name] = replace_target(ctrl, ctrl.target; factor = well_factor[name])
             end
         end
         set_active_controls!(active_controls, controls)
@@ -2932,7 +2950,9 @@ function apply_weltarg!(controls, limits, wk)
             else
                 error("WELTARG $ctype is not yet supported.")
             end
-            limit[Symbol(ctype)] = rate_target
+            # RESV here is a scalar reservoir-volume limit. The :resv
+            # history target has a different representation (rate and PVT).
+            limit[translate_target_to_symbol(new_target, shortname = true)] = rate_target
         end
         limits[well] = convert_to_immutable_storage(limit)
         old_sym = translate_target_to_symbol(ctrl.target, shortname = true)

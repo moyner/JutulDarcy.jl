@@ -160,14 +160,14 @@ function cross_term_total_surface_mass_rate_and_mixture(facility, well, state_fa
 end
 
 function cross_term_total_surface_mass_rate_and_mixture(
-        facility, well, state_facility, state_well, well_symbol, pos, cell)
+        facility, well, state_facility, state_well, well_symbol, pos, cell; effective = true)
     cfg = state_facility.WellGroupConfiguration
     ctrl = operating_control(cfg, well_symbol)
     q_t = facility_surface_mass_rate_for_well(
         facility,
         well_symbol,
         state_facility,
-        effective = true
+        effective = effective
     )
     # Hack for sparsity detection
     # bhp = bottom_hole_pressure(state_well)
@@ -704,8 +704,11 @@ function update_cross_term_in_entity!(out, i,
     well_symbol = ct.wells[i]
     pos = ct.facility_cells[i]
     cell = ct.well_cells[i]
+    # Advanced well rates all describe flowing conditions. Group balances
+    # apply uptime, while the well mass balance uses the effective rate.
     q_t, mixture = cross_term_total_surface_mass_rate_and_mixture(
-        facility, well, state_facility, state_well, well_symbol, pos, cell)
+        facility, well, state_facility, state_well, well_symbol, pos, cell;
+        effective = !facility.domain.advanced)
     for component in eachindex(out, mixture)
         out[component] = -q_t*mixture[component]*eq.scale
     end

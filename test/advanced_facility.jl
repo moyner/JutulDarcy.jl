@@ -277,6 +277,200 @@ TSTEP
     @test bhp[1] < bhp[2] < 200e5
 end
 
+@testset "Guide formula uses deck units and leaves physical potential intact" begin
+    JD = JutulDarcy
+    formula = JD.FacilityGuideRate(phase = :OIL, coefficients = (1., 1., 1., 1., 1., 1.),
+        liquid_unit = 0.158987/86400, gas_unit = 28.3168/86400)
+    q = JD.facility_guide_rate(formula, 20formula.liquid_unit, 100formula.liquid_unit,
+        200formula.gas_unit, 0.0)
+    @test q ≈ 100formula.liquid_unit/(1 + 0.2 + 2)
+    gas = JD.FacilityGuideRate(phase = :GAS, coefficients = formula.coefficients,
+        allow_increase = false, damping = 0.25)
+    @test JD.facility_guide_rate(gas, 20., 80., 200., 0.) ≈ 200/(1 + 0.2 + 0.4)
+    old = JD.GuideRateSample(0., 10.)
+    @test JD.guide_rate_sample(gas, 1., 15., old).rate == 10
+    @test JD.guide_rate_sample(gas, 1., 2., old).rate == 8
+    @test JD.guide_rate_sample(gas, 0., 2., old) === old
+    data = deck_group_test_data("""
+GCONPROD
+PROD ORAT 86.4 /
+/
+GUIDERAT
+0.2 OIL 1 2 0 0 0 0 YES 0.5 /
+WCONPROD
+P1 OPEN GRUP 5* 150 /
+P2 OPEN GRUP 5* 150 /
+/
+TSTEP
+0.1 /
+WELTARG
+P1 BHP 100 /
+/
+TSTEP
+2*0.1 /
+""")
+    case = setup_case_from_data_file(data; advanced_facility = true)
+    states = simulate_facility(case; info_level = -1)
+    names = case.model[:Facility].domain.well_symbols
+    p1, p2 = map(w -> findfirst(==(w), names), (:P1, :P2))
+    capacity = [s[:Facility][:WellPotential][p1] for s in states]
+    guides = [s[:Facility][:WellGroupConfiguration].guide_samples[:P1].rate for s in states]
+    @test capacity[2] ≈ 2capacity[1] rtol = 0.02
+    @test guides[1] ≈ capacity[1]/2
+    @test guides[2] == guides[1]
+    @test guides[3] ≈ 0.5*(guides[1] + capacity[3]/2)
+    for (i, state) in enumerate(states)
+        rates = state[:Facility][:SurfacePhaseRates]
+        @test rates[2, p1]/rates[2, p2] ≈ (i == 3 ? 1.5 : 1.0) rtol = 0.02
+    end
+end
+
+@testset "Scheduled VFP table and lift changes preserve THP control" begin
+    data = deck_group_test_data("""
+VFPPROD
+1 1015 OIL WCT GOR THP GRAT METRIC /
+0 1000 /
+120 /
+0 /
+0 /
+0 100 /
+1 1 1 1 140 240 /
+1 1 1 2 130 230 /
+VFPPROD
+2 1015 OIL WCT GOR THP GRAT METRIC /
+0 1000 /
+120 /
+0 /
+0 /
+0 100 /
+1 1 1 1 150 250 /
+1 1 1 2 140 240 /
+WCONPROD
+P1 OPEN THP 6* 120 1 0 /
+/
+TSTEP
+0.1 /
+WELTARG
+P1 LIFT 100 /
+/
+TSTEP
+0.1 /
+WELTARG
+P1 VFP 2 /
+/
+TSTEP
+0.1 /
+""")
+    case = setup_case_from_data_file(data; advanced_facility = true)
+    states = simulate_facility(case; info_level = -1)
+    rates = well_output(case.model, states, :P1, case.forces, SurfaceOilRateTarget)
+    @test rates[2] < rates[1] < 0
+    @test rates[1] ≈ rates[3] rtol = 1e-4
+    @test well_output(case.model, states, :P1, case.forces, :thp) ≈ fill(120e5, 3) rtol = 1e-4
+end
+
+@testset "Well and ancestor uptime enter each balance once" begin
+    data = deck_group_test_data("""
+GCONPROD
+FIELD ORAT 86.4 /
+/
+WCONPROD
+P1 OPEN GRUP 5* 100 /
+P2 OPEN GRUP 5* 100 /
+/
+WCONINJE
+I1 WATER OPEN RATE 86.4 1* 300 /
+/
+TSTEP
+0.1 /
+GEFAC
+CHILD 0.8 /
+PROD 0.5 /
+/
+WEFAC
+P1 0.5 /
+I1 0.25 /
+/
+TSTEP
+0.1 /
+""")
+    case = setup_case_from_data_file(data; advanced_facility = true)
+    states = simulate_facility(case; info_level = -1)
+    domain = case.model[:Facility].domain
+    p1, p2, inj = map(w -> findfirst(==(w), domain.well_symbols), (:P1, :P2, :I1))
+    child, prod, field, water = map(g -> findfirst(==(g), domain.group_symbols),
+        (:CHILD_PRODUCTION, :PROD_PRODUCTION, :FIELD_PRODUCTION, :FIELD_WATER))
+    f = states[2][:Facility]
+    @test f[:SurfacePhaseRates][2, [p1, p2]].*86400 ≈ [-144, -144] rtol = 1e-3
+    @test f[:GroupSurfacePhaseRates][2, [child, prod, field]].*86400 ≈ [-216, -172.8, -86.4] rtol = 1e-3
+    @test f[:GroupSurfaceComponentRates][2, field] ≈ -800e-3 rtol = 1e-3
+    @test f[:GroupReservoirRates][1, field] ≈
+        0.2*f[:WellReservoirVolumeRate][p1] + 0.4*f[:WellReservoirVolumeRate][p2] rtol = 1e-3
+    @test f[:GroupSurfacePhaseRates][1, water] ≈ 0.25e-3 rtol = 1e-3
+    @test f[:GroupSurfaceComponentRates][1, water] ≈ 0.25 rtol = 1e-3
+    @test f[:BottomHolePressure][inj] ≈ states[1][:Facility][:BottomHolePressure][inj] rtol = 1e-4
+    for (w, factor) in ((:P1, 0.2), (:P2, 0.4), (:I1, 0.25))
+        @test case.forces[2][:Facility].control[w].factor ≈ factor
+        @test only(case.forces[2][w].mask.values) ≈ factor
+    end
+end
+
+@testset "Flat and nested allocation agree on effective rate" begin
+    data = deck_group_test_data("""
+GCONPROD
+PROD ORAT 86.4 /
+/
+WEFAC
+P1 0.5 /
+/
+WCONPROD
+P1 OPEN GRUP 5* 150 /
+P2 OPEN GRUP 5* 150 /
+/
+TSTEP
+0.1 /
+""")
+    for advanced_facility in (false, true)
+        case = setup_case_from_data_file(data; advanced_facility)
+        f = only(simulate_facility(case; info_level = -1))[:Facility]
+        domain = case.model[:Facility].domain
+        p1, p2 = map(w -> findfirst(==(w), domain.well_symbols), (:P1, :P2))
+        g = findfirst(==(:PROD_PRODUCTION), domain.group_symbols)
+        @test f[:SurfacePhaseRates][2, [p1, p2]].*86400 ≈ [-57.6, -57.6] rtol = 1e-3
+        @test f[:GroupSurfacePhaseRates][2, g] ≈ -0.001 rtol = 1e-3
+        @test f[:GroupSurfaceComponentRates][2, g] ≈ -0.8 rtol = 1e-3
+    end
+end
+
+@testset "WELTARG reservoir limits and active targets" begin
+    data = deck_group_test_data("""
+WCONPROD
+P1 OPEN BHP 5* 150 /
+/
+WCONINJE
+I1 WATER OPEN RESV 1* 86.4 300 /
+/
+TSTEP
+0.1 /
+WELTARG
+P1 RESV 43.2 /
+I1 RESV 21.6 /
+/
+TSTEP
+0.1 /
+""")
+    case = setup_case_from_data_file(data; advanced_facility = true)
+    force = case.forces[2][:Facility]
+    @test force.control[:P1].target isa BottomHolePressureTarget
+    @test force.limits[:P1].resv_rate ≈ -0.0005
+    @test force.control[:I1].target.value ≈ 0.00025
+    states = simulate_facility(case; info_level = -1)
+    names = case.model[:Facility].domain.well_symbols
+    for (w, rate) in ((:P1, -43.2), (:I1, 21.6))
+        @test states[2][:Facility][:WellReservoirVolumeRate][findfirst(==(w), names)]*86400 ≈ rate rtol = 1e-3
+    end
+end
+
 @testset "Reservoir-rate production and scheduled connection skin" begin
     data = deck_group_test_data("""
 WCONPROD
