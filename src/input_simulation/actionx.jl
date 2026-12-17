@@ -15,7 +15,6 @@ struct DeckActionState <: AbstractActionState
     overrides::Union{Nothing, Dict{Symbol, Any}}
 end
 
-const ACTION_UDQ_ARGUMENT = r"(?<!\S)'?[FWG]U[\w_]+'?(?!\S)"
 const ACTION_WELL_KEYS = ("WCONPROD", "WCONINJE", "WCONHIST", "WCONINJH",
     "WELOPEN", "WELTARG", "WEFAC", "WGRUPCON", "WPIMULT", "WVFPDP", "WELSPECS")
 const ACTION_GROUP_KEYS = ("GCONPROD", "GCONINJE", "GECON", "GCONSUMP", "GCONSALE", "GEFAC", "GRUPTREE")
@@ -102,7 +101,7 @@ function action_condition(action)
     return result
 end
 
-function parse_action_command(data, key, records)
+function parse_action_command(data, key, records; resolve = nothing)
     if key == "WELSPECS"
         # Parsing WELSPECS also updates the global well registry. An
         # existing well may change group, preferred phase or closure
@@ -111,7 +110,7 @@ function parse_action_command(data, key, records)
         data = copy(data)
         data["SCHEDULE"] = copy(data["SCHEDULE"])
         data["SCHEDULE"]["WELSPECS"] = copy(original)
-        command = GeoEnergyIO.InputParser.parse_action_records(data, key, records)
+        command = GeoEnergyIO.InputParser.parse_action_records(data, key, records; resolve)
         for rec in command[key]
             name = rec[1]
             haskey(original, name) || throw(ArgumentError("ACTIONX cannot create well $name."))
@@ -122,7 +121,7 @@ function parse_action_command(data, key, records)
         end
         return command
     end
-    return GeoEnergyIO.InputParser.parse_action_records(data, key, records)
+    return GeoEnergyIO.InputParser.parse_action_records(data, key, records; resolve)
 end
 
 function setup_deck_actions(data, advanced)
@@ -130,7 +129,15 @@ function setup_deck_actions(data, advanced)
     any(s -> haskey(s, "ACTIONX"), steps) || return nothing
     advanced || throw(ArgumentError("ACTIONX requires advanced_facility = true."))
     definitions = NamedTuple[]
+    latest = Dict{String, Int}()
+    expires = Int[]
     for (i, step) in enumerate(steps), a in get(step, "ACTIONX", ())
+        # Reusing a name replaces its definition and starts a new counter.
+        if haskey(latest, a.name)
+            expires[latest[a.name]] = i
+        end
+        push!(expires, length(steps) + 1)
+        latest[a.name] = length(expires)
         push!(definitions, (; a.name, a.count, a.wait, step = i,
             condition = action_condition(a), commands = action_commands(a)))
     end
@@ -144,10 +151,12 @@ function setup_deck_actions(data, advanced)
     structure = OrderedDict{String, Any}[]
     for action in definitions, (key, records) in action.commands
         key in ACTION_GROUP_KEYS || key == "WELSPECS" || continue
-        raw = [replace(r, ACTION_UDQ_ARGUMENT => "0") for r in records]
-        push!(structure, parse_action_command(data, key, raw))
+        # Group and source names are literal fields. Only the presence
+        # of a numeric target matters for the potential connections.
+        resolve = (target, variable) -> 0.0
+        push!(structure, parse_action_command(data, key, records; resolve))
     end
-    return (; definitions, start, scales, data, connections = Dict{Symbol, Any}(), structure)
+    return (; definitions, expires, start, scales, data, connections = Dict{Symbol, Any}(), structure)
 end
 
 function attach_deck_actions!(model, forces, program)
@@ -162,59 +171,34 @@ function attach_deck_actions!(model, forces, program)
     # A well may switch stream, or come under control of a group that
     # initially had no limits. Register those couplings before AD tracing.
     groups = domain.group_symbols
+    positions = Dict(name => i for (i, name) in enumerate(groups))
+    index(name, stream) = positions[deck_group_symbol(name, stream)]
     membership = Dict(Symbol(w) => Set([Symbol(spec.group)]) for (w, spec) in program.data["SCHEDULE"]["WELSPECS"])
     for step in Iterators.flatten((program.data["SCHEDULE"]["STEPS"], program.structure)), rec in get(step, "WELSPECS", ())
         push!(membership[Symbol(rec[1])], Symbol(rec[2]))
     end
     for (i, name) in enumerate(domain.well_symbols), group in membership[name], stream in DECK_FACILITY_STREAMS
-        g = findfirst(==(deck_group_symbol(group, stream)), groups)
-        union!(domain.group_well_stencils[g], (i,))
-        union!(domain.well_group_stencils[i], (g,))
+        facility_member_stencil!(domain, index(group, stream), i)
     end
-    positions = Dict(name => i for (i, name) in enumerate(groups))
-    index(name, stream) = positions[deck_group_symbol(name, stream)]
     for step in program.structure
         for (child, parent) in get(step, "GRUPTREE", ()), stream in DECK_FACILITY_STREAMS
             g, p = index(child, stream), index(parent, stream)
-            union!(domain.group_stencils[g], (p,))
-            union!(domain.group_stencils[p], (g,))
+            facility_group_link!(domain, g, p)
         end
         for rec in get(step, "GCONSALE", ())
             prod, inj = index(first(rec), DECK_PRODUCTION), index(first(rec), :GAS)
-            union!(domain.group_stencils[prod], (inj,))
-            union!(domain.group_stencils[inj], (prod,))
+            facility_group_link!(domain, prod, inj)
         end
         for rec in get(step, "GCONINJE", ())
             g = index(rec[1], deck_injection_stream(rec[2]))
             for l in deck_injection_limits(rec, positions).limits
-                l.source != 0 && union!(domain.group_stencils[g], (l.source,))
-                union!(domain.group_stencils[g], l.other_injection)
+                facility_limit_stencil!(domain, g, l)
             end
         end
     end
     for f in forces
         f[:Facility] = merge(f[:Facility], (; actionx = program))
     end
-end
-
-# Glob syntax is deliberately independent of regular expression syntax.
-function action_match(pattern, well)
-    chars = collect(String(well))
-    matches = falses(length(chars)+1)
-    matches[1] = true
-    for p in pattern
-        if p == '*'
-            for i in eachindex(chars)
-                matches[i+1] |= matches[i]
-            end
-        else
-            for i in reverse(eachindex(chars))
-                matches[i+1] = matches[i] && (p == '?' || p == chars[i])
-            end
-            matches[1] = false
-        end
-    end
-    return last(matches)
 end
 
 function action_summary(ctx, key, selector)
@@ -254,8 +238,14 @@ function action_summary(ctx, key, selector)
     if prefix != 'W' && q in ("MWPR", "MWIN")
         s = f.WellGroupConfiguration.schedule
         function flowing(g)
-            count = sum(i -> abs(f.TotalSurfaceMassRate[i]) > MIN_INITIAL_WELL_RATE, s.members[g]; init = 0)
-            return count + sum(flowing, s.children[g]; init = 0)
+            pending = [g]
+            total = 0
+            while !isempty(pending)
+                node = pop!(pending)
+                total += count(i -> abs(f.TotalSurfaceMassRate[i]) > MIN_INITIAL_WELL_RATE, s.members[node])
+                append!(pending, s.children[node])
+            end
+            return total
         end
         streams = q == "MWPR" ? (:PRODUCTION,) : (:WATER, :GAS, :OIL)
         total = 0
@@ -358,7 +348,7 @@ function eval_action_expression(ctx, expr, selector, stack)
     if op == "select"
         key, pattern = expr[2:3]
         if startswith(key, "W") && any(in(('*', '?')), pattern)
-            action_match(pattern, selector) || return NaN
+            GeoEnergyIO.InputParser.matches_deck_name(pattern, selector) || return NaN
             return action_value(ctx, key, selector, stack)
         end
         return action_value(ctx, key, pattern, stack)
@@ -400,7 +390,7 @@ function match_action(ctx, expr)
     if startswith(left.name, "W")
         wells = Symbol[]
         for well in ctx.model.domain.well_symbols
-            action_match(left.selector, well) || continue
+            GeoEnergyIO.InputParser.matches_deck_name(left.selector, well) || continue
             lhs = action_value(ctx, left.name, well)
             rhs = action_value(ctx, right.name, something(right.selector, well))
             isfinite(lhs) && isfinite(rhs) && cmp(lhs, rhs) && push!(wells, well)
@@ -435,7 +425,7 @@ function resolve_action(ctx, action, wells)
                     isempty(wells) && throw(ArgumentError("ACTIONX $(action.name) has '?' without a well match."))
                     wells
                 else
-                    matches = filter(w -> action_match(name, w), ctx.model.domain.well_symbols)
+                    matches = filter(w -> GeoEnergyIO.InputParser.matches_deck_name(name, w), ctx.model.domain.well_symbols)
                     isempty(matches) && throw(ArgumentError("ACTIONX $(action.name): no wells match $name."))
                     matches
                 end
@@ -444,16 +434,15 @@ function resolve_action(ctx, action, wells)
             end
             for target in names
                 rest = length(fields) == 1 ? "" : fields[2]
-                # Only numeric arguments may contain a UDQ reference.
-                rest = replace(rest, ACTION_UDQ_ARGUMENT => function(token)
-                    x = action_value(ctx, strip(token, '\''), target)
-                    isfinite(x) || throw(ArgumentError("Nonfinite ACTIONX argument $token."))
-                    return string(x)
-                end)
                 push!(resolved, "'$target' $rest")
             end
         end
-        push!(commands, parse_action_command(ctx.program.data, key, resolved))
+        function resolve(target, variable)
+            x = action_value(ctx, variable, Symbol(target))
+            isfinite(x) || throw(ArgumentError("Nonfinite ACTIONX argument $variable for $target."))
+            return x
+        end
+        push!(commands, parse_action_command(ctx.program.data, key, resolved; resolve))
     end
     return commands
 end
@@ -495,14 +484,16 @@ end
 function evaluate_actions(program, prior, model, storage, time)
     events = prior.events
     ctx = nothing
+    counts = zeros(Int, length(program.definitions))
+    last_run = fill(-Inf, length(counts))
+    for event in events
+        counts[event.definition] += 1
+        last_run[event.definition] = event.time
+    end
     for (j, a) in enumerate(program.definitions)
-        a.step <= prior.step || continue
-        # A later definition with the same name starts a new counter.
-        any(k -> k > j && program.definitions[k].step <= prior.step &&
-            program.definitions[k].name == a.name, eachindex(program.definitions)) && continue
-        runs = filter(e -> e.definition == j, prior.events)
-        length(runs) < a.count || continue
-        !isempty(runs) && time - last(runs).time + 8eps(time) < a.wait && continue
+        a.step <= prior.step < program.expires[j] || continue
+        counts[j] < a.count || continue
+        time - last_run[j] + 8eps(time) < a.wait && continue
         isnothing(ctx) && (ctx = action_context(program, prior, model, storage, time))
         fire, wells = match_action(ctx, a.condition)
         fire || continue

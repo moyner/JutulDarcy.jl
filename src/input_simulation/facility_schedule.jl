@@ -164,6 +164,27 @@ function deck_well_vfp_record(key, rec)
     return (injection = true, table = 0, lift = 0.0, limit = Inf, thp_control = false)
 end
 
+# Each stream has its own FIELD root. A node with one physical parent is
+# reachable from exactly one root unless its chain contains a cycle.
+function facility_group_order(parent, children, names)
+    order = findall(iszero, parent)
+    depth = zeros(Int, length(parent))
+    cursor = 1
+    while cursor <= length(order)
+        g = order[cursor]
+        for child in children[g]
+            depth[child] = depth[g] + 1
+            push!(order, child)
+        end
+        cursor += 1
+    end
+    if length(order) != length(parent)
+        missing = setdiff(eachindex(parent), order)
+        throw(ArgumentError("Cycle in GRUPTREE prevents $(names[first(missing)]) from reaching FIELD."))
+    end
+    return order, depth
+end
+
 function parse_facility_schedules(model, data; group_shutdown_interval = :report, replay_from = nothing)
     group_shutdown_interval in (:report, :ministep) ||
         throw(ArgumentError("group_shutdown_interval must be :report or :ministep."))
@@ -219,6 +240,7 @@ function parse_facility_schedules(model, data; group_shutdown_interval = :report
                 gas_unit = convert_between_unit_systems(1.0, :gas_rate_surface; from = units))
         end
         for rec in get(step, "GRUPTREE", [])
+            rec[1] == "FIELD" && throw(ArgumentError("GRUPTREE cannot assign a parent to FIELD."))
             tree[Symbol(rec[1])] = Symbol(rec[2])
         end
         for rec in get(step, "WELSPECS", [])
@@ -331,13 +353,16 @@ function parse_facility_schedules(model, data; group_shutdown_interval = :report
             end
         end
         apply_gas_sales!(group_limits, positions, sales, consumption)
-        for name in keys(tree)
-            visited = Set([name])
-            parent = get(tree, name, :FIELD)
-            while parent != :FIELD
-                parent in visited && throw(ArgumentError("Cycle in GRUPTREE at $parent."))
-                push!(visited, parent)
-                parent = get(tree, parent, :FIELD)
+        order, group_depth = facility_group_order(physical_parent, children, domain.group_symbols)
+        # Physical ancestry determines uptime and inherited FLD actions.
+        # A control break only cuts the chain used for guide allocation.
+        uptime = copy(efficiency)
+        inherited = fill(:rate, ng)
+        for g in order
+            p = physical_parent[g]
+            if p != 0
+                uptime[g] *= uptime[p]
+                inherited[g] = basis[p] == :rate ? inherited[p] : basis[p]
             end
         end
         shutdown = Tuple{Int, FacilityGroupLimit}[]
@@ -347,16 +372,21 @@ function parse_facility_schedules(model, data; group_shutdown_interval = :report
             end
             entry = get(production, key, nothing)
             isnothing(entry) && continue
-            parent = physical_parent[g]
-            while parent != 0 && basis[parent] == :rate
-                parent = physical_parent[parent]
-            end
             for limit in entry.shutdown
-                if entry.inherit && parent != 0 && basis[parent] == limit.quantity
+                if entry.inherit && inherited[g] == limit.quantity
                     push!(group_limits[g], limit)
                 else
                     push!(shutdown, (g, limit))
                 end
+            end
+        end
+        allocation_basis = Vector{Union{Nothing, Symbol}}(nothing, ng)
+        for g in order
+            p = control_parent[g]
+            if p != 0 && !isnothing(allocation_basis[p])
+                allocation_basis[g] = allocation_basis[p]
+            elseif !isempty(group_limits[g])
+                allocation_basis[g] = basis[g]
             end
         end
         members = [Int[] for _ in 1:ng]
@@ -370,28 +400,14 @@ function parse_facility_schedules(model, data; group_shutdown_interval = :report
             stream = get(streams, name, DECK_PRODUCTION)
             g = positions[deck_group_symbol(membership[name], stream)]
             push!(members[g], w)
-            group = membership[name]
-            while group != :FIELD
-                well_group_efficiency[w] *= get(factors, group, 1.0)
-                group = get(tree, group, :FIELD)
-            end
+            well_group_efficiency[w] = uptime[g]
             guide = get(guides, name, nothing)
-            if isnothing(guide) || guide[2] != "NO"
-                parent = g
-                has_constraint = false
-                while parent != 0
-                    if !isempty(group_limits[parent])
-                        has_constraint = true
-                        well_basis[w] = basis[parent]
-                    end
-                    parent = control_parent[parent]
-                end
-                if has_constraint
-                    well_group[w] = g
-                    if !isnothing(guide)
-                        well_guide[w] = guide[3]
-                        well_guide_scale[w] = guide[5]
-                    end
+            if !isnothing(allocation_basis[g]) && (isnothing(guide) || guide[2] != "NO")
+                well_group[w] = g
+                well_basis[w] = allocation_basis[g]
+                if !isnothing(guide)
+                    well_guide[w] = guide[3]
+                    well_guide_scale[w] = guide[5]
                 end
             end
             settings = get(table_by_well, name, nothing)
@@ -417,12 +433,12 @@ function parse_facility_schedules(model, data; group_shutdown_interval = :report
                 push!(shutdown_members[g], w)
             end
         end
-        rules = group_shutdown_rules(shutdown, shutdown_members, children, physical_parent)
+        rules = group_shutdown_rules(shutdown, shutdown_members, children, group_depth)
         preferred_rate = map(domain.well_symbols) do name
             phase = preferred[name]
             phase == "GAS" ? :grat : phase in ("WAT", "WATER") ? :wrat : :orat
         end
-        push!(out, FacilitySchedule(members, children, efficiency, well_group_efficiency,
+        push!(out, FacilitySchedule(members, children, order, efficiency, well_group_efficiency,
             control_parent, group_limits, group_guide,
             well_group, well_basis, well_guide, well_guide_scale, vfp, guide_formula,
             rules, preferred_rate, open_wells, copy(stop_wells), step_index, group_shutdown_interval))

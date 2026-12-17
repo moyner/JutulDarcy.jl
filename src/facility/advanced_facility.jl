@@ -30,6 +30,7 @@ end
 struct FacilitySchedule <: AbstractFacilitySchedule
     members::Vector{Vector{Int}}
     children::Vector{Vector{Int}}
+    group_order::Vector{Int} # Physical parents precede children, across all streams.
     efficiency::Vector{Float64}
     # Product of the physical ancestor efficiencies, independent of whether
     # those groups participate in allocation.
@@ -58,20 +59,35 @@ function facility_well_group_stencil(model, well)
     return model.domain.well_group_stencils[well]
 end
 
+# Register both directions of physical links. A later ACTIONX can enable
+# allocation through an existing edge without changing physical membership.
+function facility_member_stencil!(domain, group, well)
+    union!(domain.group_well_stencils[group], (well,))
+    union!(domain.well_group_stencils[well], (group,))
+end
+
+function facility_group_link!(domain, a, b)
+    union!(domain.group_stencils[a], (b,))
+    union!(domain.group_stencils[b], (a,))
+end
+
+function facility_limit_stencil!(domain, g, limit)
+    # Voidage is lagged. Only fully implicit targets add Jacobian entries.
+    limit.quantity == :vrep && return
+    limit.source != 0 && union!(domain.group_stencils[g], (limit.source,))
+    union!(domain.group_stencils[g], limit.other_injection)
+end
+
 function facility_schedule_stencils!(domain::WellGroup, schedules)
-    for schedule in schedules
-        for g in eachindex(domain.group_symbols)
-            union!(domain.group_well_stencils[g], schedule.members[g])
-            union!(domain.group_stencils[g], schedule.children[g])
-            parent = schedule.control_parent[g]
-            parent != 0 && union!(domain.group_stencils[g], (parent,))
-            for limit in schedule.limits[g]
-                limit.source != 0 && union!(domain.group_stencils[g], (limit.source,))
-                limit.quantity == :resv && union!(domain.group_stencils[g], limit.other_injection)
-            end
+    for schedule in schedules, g in eachindex(domain.group_symbols)
+        for w in schedule.members[g]
+            facility_member_stencil!(domain, g, w)
         end
-        for (i, g) in enumerate(schedule.well_group)
-            g != 0 && union!(domain.well_group_stencils[i], (g,))
+        for child in schedule.children[g]
+            facility_group_link!(domain, g, child)
+        end
+        for limit in schedule.limits[g]
+            facility_limit_stencil!(domain, g, limit)
         end
     end
     return domain
@@ -205,46 +221,43 @@ function facility_allocation_guides(state, domain, schedule)
     # A group's specified guide sets its share at the parent. Rescale its
     # participating wells together to preserve the allocation within it.
     factors = ones(length(schedule.children))
-    function group_potential(g)
-        physical = sum(w -> guides[w] > 0 ? local_well_efficiency(cfg, domain, w)*guide_potential(state, w) : 0.0,
-            schedule.members[g]; init = 0.0)
-        for child in schedule.children[g]
-            if schedule.control_parent[child] == g
-                physical += schedule.efficiency[child]*group_potential(child)
-            end
+    physical = zeros(length(factors))
+    total = zeros(length(factors))
+    # Bottom up for potential, then propagate the root reference down each
+    # participating tree. A group declining parent control starts a new tree.
+    for g in Iterators.reverse(schedule.group_order)
+        for w in schedule.members[g]
+            guides[w] > 0 || continue
+            efficiency = local_well_efficiency(cfg, domain, w)
+            physical[g] += efficiency*guide_potential(state, w)
+            total[g] += efficiency*guides[w]
         end
-        return physical
+        parent = schedule.control_parent[g]
+        parent == 0 || (physical[parent] += schedule.efficiency[g]*physical[g])
     end
-    function group_guide(g, reference_rate)
-        total = sum(w -> local_well_efficiency(cfg, domain, w)*guides[w], schedule.members[g]; init = 0.0)
-        for child in schedule.children[g]
-            if schedule.control_parent[child] == g
-                total += schedule.efficiency[child]*group_guide(child, reference_rate)
-            end
-        end
-        specified = schedule.group_guide[g]*reference_rate
-        if specified > 0 && total > 0
-            factors[g] = specified/total
-            total = specified
-        end
-        return total
+    for g in schedule.group_order
+        parent = schedule.control_parent[g]
+        parent == 0 || (physical[g] = physical[parent])
     end
-    for g in eachindex(factors)
-        if schedule.control_parent[g] == 0
-            physical = group_potential(g)
-            total = group_guide(g, physical)
-            if physical > 0 && total > 0
-                # Only the guide ratios matter. Keep the common scale near
-                # the BHP capacity even when the input uses small weights.
-                factors[g] *= physical/total
-            end
+    for g in Iterators.reverse(schedule.group_order)
+        specified = schedule.group_guide[g]*physical[g]
+        if specified > 0 && total[g] > 0
+            factors[g] = specified/total[g]
+            total[g] = specified
+        end
+        parent = schedule.control_parent[g]
+        if parent != 0
+            total[parent] += schedule.efficiency[g]*total[g]
+        elseif physical[g] > 0 && total[g] > 0
+            factors[g] *= physical[g]/total[g]
         end
     end
-    for (well, g) in enumerate(schedule.well_group)
-        while g != 0
-            guides[well] *= factors[g]
-            g = schedule.control_parent[g]
-        end
+    for g in schedule.group_order
+        parent = schedule.control_parent[g]
+        parent == 0 || (factors[g] *= factors[parent])
+    end
+    for (w, g) in enumerate(schedule.well_group)
+        g == 0 || (guides[w] *= factors[g])
     end
     return guides
 end
@@ -260,12 +273,15 @@ function seed_group_multipliers!(state, model)
     guides = zeros(length(m))
     basis = fill(:rate, length(m))
     for (well, g) in enumerate(schedule.well_group)
-        contribution = local_well_efficiency(cfg, model.domain, well)*well_guides[well]
-        while g != 0
-            guides[g] += contribution
-            basis[g] = schedule.well_basis[well]
-            contribution *= schedule.efficiency[g]
-            g = schedule.control_parent[g]
+        g == 0 && continue
+        guides[g] += local_well_efficiency(cfg, model.domain, well)*well_guides[well]
+        basis[g] = schedule.well_basis[well]
+    end
+    for g in Iterators.reverse(schedule.group_order)
+        parent = schedule.control_parent[g]
+        if parent != 0 && guides[g] > 0
+            guides[parent] += schedule.efficiency[g]*guides[g]
+            basis[parent] = basis[g]
         end
     end
     guess = ones(length(m))
@@ -297,14 +313,10 @@ function seed_group_multipliers!(state, model)
         end
         scale[g] = clamp(guess[g], 1e-4, 1.0)
     end
-    for g in eachindex(m)
-        initial = guess[g]
+    for g in schedule.group_order
         parent = schedule.control_parent[g]
-        while parent != 0
-            initial = min(initial, guess[parent])
-            parent = schedule.control_parent[parent]
-        end
-        m[g] = Jutul.replace_value(m[g], initial)
+        parent == 0 || (guess[g] = min(guess[g], guess[parent]))
+        m[g] = Jutul.replace_value(m[g], guess[g])
     end
     cfg.group_control_scale = scale
     return nothing

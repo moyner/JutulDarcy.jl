@@ -1,28 +1,19 @@
 # Shutdown checks follow physical membership, including wells operating under
 # individual constraints and child groups that decline parent allocation.
-function group_shutdown_rules(shutdown, members, children, parent)
+function group_shutdown_rules(shutdown, members, children, depth)
     rules = GroupShutdownRule[]
     isempty(shutdown) && return rules
-    function depth(g)
-        d = 0
-        while parent[g] != 0
-            d += 1
-            g = parent[g]
-        end
-        return d
-    end
-    function collect_wells!(indices, g)
-        append!(indices, members[g])
-        for child in children[g]
-            collect_wells!(indices, child)
-        end
-        return indices
-    end
     # The more specific group acts first. Preserve deck phase order for
     # concurrent violations in the same group.
-    sort!(shutdown; by = pair -> -depth(first(pair)))
+    sort!(shutdown; by = pair -> -depth[first(pair)])
     for (g, limit) in shutdown
-        wells = collect_wells!(Int[], g)
+        wells = Int[]
+        pending = [g]
+        while !isempty(pending)
+            node = pop!(pending)
+            append!(wells, members[node])
+            append!(pending, children[node])
+        end
         push!(rules, GroupShutdownRule(g, limit.quantity, limit.value, wells))
     end
     return rules

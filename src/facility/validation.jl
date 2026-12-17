@@ -52,20 +52,28 @@ function validate_facility_constraints(case::JutulCase, states::AbstractVector;
         force = forces[:Facility]
         haskey(report, :Facility) || throw(ArgumentError("Missing Facility at report $step. Pass the full result instead of reservoir-only states."))
         f = JutulStorage(report[:Facility])
+        ctx = (; step, time, deviations, actions, atol, rtol, checks = Ref(0))
         action = f.WellGroupConfiguration.action_state
-        if !isnothing(action) && !isnothing(action.overrides)
-            force = action.overrides[:Facility]
+        if haskey(force, :actionx)
+            prior = isnothing(previous) ? nothing : previous.action_state
+            current = force.facility_schedule
+            audit_action_history!(ctx, force.actionx, current.step, action, prior)
+            if !isnothing(action) && !isempty(action.events)
+                # Reconstruct controls from the case and accepted commands.
+                # The solver's cached overrides are not an independent reference.
+                replay = action_overrides(force.actionx, current, action.events, case.model, forces, deck_step + 1)
+                force = replay[:Facility]
+            end
         end
         schedule = force.facility_schedule
-        ctx = (; step, time, deviations, actions, atol, rtol, checks = Ref(0))
         audit_well_constraints!(ctx, model, f, force, previous)
         if !isnothing(schedule)
             totals = audit_group_balances!(ctx, model, f, force)
             audit_group_limits!(ctx, model, f, schedule, totals)
             if case.input_data isa AbstractDict && haskey(case.input_data, "SCHEDULE")
                 steps = case.input_data["SCHEDULE"]["STEPS"]
-                if !isnothing(action)
-                    steps = action_steps(forces[:Facility].actionx, action.step, action.events)
+                if haskey(forces[:Facility], :actionx) && !isnothing(action)
+                    steps = action_steps(forces[:Facility].actionx, forces[:Facility].facility_schedule.step, action.events)
                 end
                 for j in (deck_step + 1):schedule.step
                     for rec in get(steps[j], "GCONSALE", ())
@@ -142,6 +150,43 @@ function audit_bound!(ctx, name, constraint, actual, relation, limit, unit = :ra
         return true
     end
     return error >= -tol
+end
+
+# Intermediate accepted states need not be saved. We can still verify the
+# event log's continuity, definition lifetimes, repetition limits and delays.
+function audit_action_history!(ctx, program, step, action, prior)
+    check(key, valid) = audit_bound!(ctx, :ACTIONX, key, valid, :eq, true, :status)
+    check(:schedule_step, !isnothing(action) && action.step == step)
+    isnothing(action) && return
+    events = action.events
+    if !isnothing(prior)
+        consistent = length(events) >= length(prior.events) && all(eachindex(prior.events)) do i
+            a, b = events[i], prior.events[i]
+            a.definition == b.definition && a.time == b.time && a.step == b.step &&
+                a.name == b.name && a.wells == b.wells && isequal(a.commands, b.commands)
+        end
+        check(:history, consistent)
+    end
+    counts = zeros(Int, length(program.definitions))
+    last_run = fill(-Inf, length(counts))
+    last_time = 0.0
+    last_step = 1
+    for event in events
+        j = event.definition
+        t = event.time
+        check(:chronology, last_time <= t <= ctx.time + 8eps(ctx.time) && last_step <= event.step <= step)
+        last_time, last_step = t, event.step
+        if !checkbounds(Bool, counts, j)
+            check(:definition, false)
+            continue
+        end
+        a = program.definitions[j]
+        check(:definition, event.name == a.name && a.step <= event.step < program.expires[j])
+        counts[j] += 1
+        check(:run_count, counts[j] <= a.count)
+        check(:minimum_wait, t - last_run[j] + 8eps(t) >= a.wait)
+        last_run[j] = t
+    end
 end
 
 function audit_well_constraints!(ctx, model, f, force, previous)
@@ -238,10 +283,6 @@ end
 function audit_group_balances!(ctx, model, f, force)
     s = force.facility_schedule
     names = model.domain.group_symbols
-    parents = zeros(Int, length(names))
-    for (g, children) in enumerate(s.children), child in children
-        parents[child] = g
-    end
     function totals(wells, stored, label, unit)
         expected = zeros(size(stored))
         for (g, members) in enumerate(s.members), i in members
@@ -249,13 +290,13 @@ function audit_group_balances!(ctx, model, f, force)
             ctrl = force.control[well]
             ctrl isa DisabledControl && continue
             factor = ctrl.factor/s.well_group_efficiency[i]
-            j = g
-            while j != 0
-                for c in axes(expected, 1)
-                    expected[c, j] += factor*wells[c, i]
-                end
-                factor *= s.efficiency[j]
-                j = parents[j]
+            for c in axes(expected, 1)
+                expected[c, g] += factor*wells[c, i]
+            end
+        end
+        for g in Iterators.reverse(s.group_order), child in s.children[g]
+            for c in axes(expected, 1)
+                expected[c, g] += s.efficiency[child]*expected[c, child]
             end
         end
         for g in eachindex(names), c in axes(stored, 1)

@@ -715,3 +715,19 @@ TSTEP
     p = well_output(case.model, states, :P1, case.forces)
     @test p[2] < p[1]
 end
+
+@testset "Invalid facility topology" begin
+    for edge in ("FIELD CHILD", "PROD CHILD", "PROD PROD")
+        data = deck_group_test_data("""
+        GRUPTREE
+        $edge /
+        /
+        WCONPROD
+        P1 OPEN ORAT 10 4* 100 /
+        /
+        TSTEP
+        0.25 /
+        """)
+        @test_throws ArgumentError setup_case_from_data_file(data; advanced_facility = true)
+    end
+end

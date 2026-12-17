@@ -110,6 +110,17 @@ end
         @test [c.requested_controls[:P1].factor for c in cfg] == [1.0, 0.75, 0.75]
         @test case.forces[1][:Facility].control[:P1].factor == 1.0
         @test cfg[2].action_state.overrides[:P1].mask.values == [0.75]
+        # Replay the actual event log, even if the cached controls would
+        # explain the saved rates. Also detect an illegal second firing.
+        # Unchanged reports share their log. Damage only the second report.
+        damaged = deepcopy.(states)
+        log = damaged[2][:Facility][:WellGroupConfiguration].action_state.events
+        only(first(log).commands[1]["GCONPROD"])[3] = 50/86400
+        push!(log, first(log))
+        errors = validate_facility_constraints(case, damaged; io = nothing).deviations
+        @test any(d -> d.step == 2 && d.constraint == :run_count, errors)
+        @test any(d -> d.step == 2 && d.name == :PROD_PRODUCTION && d.constraint == :orat, errors)
+        @test any(d -> d.step == 3 && d.constraint == :history, errors)
     end
 end
 
@@ -118,9 +129,6 @@ end
         data = deck_group_test_data("ACTIONX\nA /\n$block\nENDACTIO\nTSTEP\n1 /")
         @test_throws ArgumentError setup_case_from_data_file(data; advanced_facility = true)
     end
-    @test JutulDarcy.action_match("P?", :P1)
-    @test !JutulDarcy.action_match("P?", :P10)
-    @test !JutulDarcy.action_match("P*", :AP1)
 end
 
 @testset "Ranked selection and group changes" begin
